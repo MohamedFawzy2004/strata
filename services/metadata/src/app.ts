@@ -150,7 +150,12 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
 
   async function failUpload(fileId: string, reason: string) {
     await withTx(pool, async (c) => {
-      const res = await c.query(`UPDATE files SET status = 'FAILED', updated_at = now() WHERE id = $1 AND status = 'UPLOADING' RETURNING id`, [fileId]);
+      // A failed attempt releases its Idempotency-Key: there is no result to replay, so a client retry
+      // with the same key starts a fresh attempt instead of being blocked forever.
+      const res = await c.query(
+        `UPDATE files SET status = 'FAILED', idempotency_key = NULL, updated_at = now() WHERE id = $1 AND status = 'UPLOADING' RETURNING id`,
+        [fileId],
+      );
       if (!res.rowCount) return;
       const chunks = await c.query<{ id: string; planned_nodes: string[] }>('SELECT id, planned_nodes FROM chunks WHERE file_id = $1', [fileId]);
       for (const ch of chunks.rows) await enqueueCleanup(c, ch.id, ch.planned_nodes, 'UPLOAD_FAILED');
