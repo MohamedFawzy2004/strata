@@ -136,6 +136,11 @@ describe('failure detection and NodeDown delivery', () => {
     assert.deepEqual(await reg.sweepOnce(), [], 'second sweep must not transition again');
     const events = await pool.query(`SELECT failure_epoch FROM node_events_outbox WHERE node_id = 'storage-2'`);
     assert.equal(events.rowCount, 1);
+    // status_changed_at and last_seen come from the same (database) clock, so the threshold is checkable
+    // without trusting the observer's clock.
+    const node = (await app.inject({ url: '/nodes?status=ALL', headers: asMeta })).json().data.nodes.find((n: { id: string }) => n.id === 'storage-2');
+    const gap = (Date.parse(node.status_changed_at) - Date.parse(node.last_seen)) / 1000;
+    assert.ok(gap >= 15, `DOWN recorded ${gap}s after the last heartbeat`);
     const late = await beat('storage-2', { epoch, seq: 99, boot_id: bootId });
     assert.equal(late.json().error.code, 'NODE_DOWN', 'a DOWN node must re-register');
     const up = await app.inject({ url: '/nodes?status=UP', headers: asMeta });

@@ -53,12 +53,14 @@ describe('storage-2 loss and recovery', () => {
       return n.status === 'DOWN' ? n : undefined;
     }, 30_000, 250);
     const observed = Date.now();
-    // The threshold runs from the LAST HEARTBEAT, which was up to one interval (5 s) before the kill.
-    const sinceLastSeen = (observed - Date.parse(down.last_seen)) / 1000;
+    // The threshold runs from the LAST HEARTBEAT (up to one 5 s interval before the kill). It is checked on the
+    // Registry's database clock alone: status_changed_at - last_seen. Mixing in this process's clock is wrong
+    // whenever the database host's clock is skewed (measured 1.39 s for the Docker VM after a restart).
+    const dbGap = (Date.parse(down.status_changed_at) - Date.parse(down.last_seen)) / 1000;
     const sinceKill = (observed - killedAt) / 1000;
     timeline.detected_after_kill_s = sinceKill;
-    timeline.detected_after_last_heartbeat_s = sinceLastSeen;
-    assert.ok(sinceLastSeen >= 14.5 && sinceLastSeen <= 17.5, `DOWN ${sinceLastSeen}s after the last heartbeat (threshold 15 s + sweep 1 s)`);
+    timeline.detected_after_last_heartbeat_s = dbGap;
+    assert.ok(dbGap >= 15 && dbGap <= 17, `DOWN recorded ${dbGap}s after the last heartbeat (threshold 15 s + 1 s sweep)`);
     assert.ok(sinceKill >= 10 && sinceKill <= 17.5, `DOWN ${sinceKill}s after the kill (15 s minus up to one 5 s interval, plus sweep)`);
   });
 

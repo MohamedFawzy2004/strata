@@ -54,17 +54,18 @@ const nodeSchema = {
     id: { type: 'string' }, name: { type: 'string' }, base_url: { type: 'string' }, status: { type: 'string', enum: ['UP', 'DOWN'] },
     last_seen: { type: 'string', format: 'date-time' }, used_bytes: { type: 'integer' }, epoch: { type: 'integer' },
     failure_epoch: { type: 'integer' }, seconds_since_seen: { type: 'number' },
+    status_changed_at: { type: 'string', format: 'date-time' },
   },
 };
 
 interface NodeRow {
   id: string; name: string; base_url: string; status: string; last_seen: Date; used_bytes: string; epoch: string;
-  failure_epoch: string; age: number;
+  failure_epoch: string; age: number; status_changed_at: Date;
 }
 const toNode = (r: NodeRow) => ({
   id: r.id, name: r.name, base_url: r.base_url, status: r.status, last_seen: r.last_seen.toISOString(),
   used_bytes: Number(r.used_bytes), epoch: Number(r.epoch), failure_epoch: Number(r.failure_epoch),
-  seconds_since_seen: Math.round(r.age * 10) / 10,
+  seconds_since_seen: Math.round(r.age * 10) / 10, status_changed_at: r.status_changed_at.toISOString(),
 });
 
 export interface Registry extends Service {
@@ -132,7 +133,8 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
         `INSERT INTO nodes (id, name, base_url, status, boot_id, used_bytes, last_seen)
          VALUES ($1, $1, $2, 'UP', $3, $4, now())
          ON CONFLICT (id) DO UPDATE SET base_url = EXCLUDED.base_url, status = 'UP', boot_id = EXCLUDED.boot_id,
-           used_bytes = EXCLUDED.used_bytes, epoch = nodes.epoch + 1, seq = 0, last_seen = now(), registered_at = now()
+           used_bytes = EXCLUDED.used_bytes, epoch = nodes.epoch + 1, seq = 0, last_seen = now(), registered_at = now(),
+           status_changed_at = CASE WHEN nodes.status = 'UP' THEN nodes.status_changed_at ELSE now() END
          RETURNING epoch`,
         [body.node_id, url, body.boot_id, body.used_bytes ?? 0],
       );
@@ -214,7 +216,7 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
     async (req) => {
       const { status } = req.query as { status: 'UP' | 'DOWN' | 'ALL' };
       const res = await pool.query<NodeRow & { fresh: boolean }>(
-        `SELECT id, name, base_url, status, last_seen, used_bytes, epoch, failure_epoch,
+        `SELECT id, name, base_url, status, last_seen, used_bytes, epoch, failure_epoch, status_changed_at,
                 EXTRACT(EPOCH FROM now() - last_seen)::float8 AS age,
                 last_seen > now() - make_interval(secs => $1) AS fresh
            FROM nodes ORDER BY id`,
@@ -231,7 +233,7 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
   async function sweepOnce() {
     const downed = await withTx(pool, async (c) => {
       const res = await c.query<{ id: string; failure_epoch: string; last_seen: Date }>(
-        `UPDATE nodes SET status = 'DOWN', failure_epoch = failure_epoch + 1
+        `UPDATE nodes SET status = 'DOWN', failure_epoch = failure_epoch + 1, status_changed_at = now()
           WHERE status = 'UP' AND last_seen <= now() - make_interval(secs => $1)
           RETURNING id, failure_epoch, last_seen`,
         [cfg.nodeDownSeconds],
