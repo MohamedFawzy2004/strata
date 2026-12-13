@@ -261,7 +261,9 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
         if (draining) return;
         draining = true;
         app.log.info({ signal }, 'shutdown requested, draining');
-        await new Promise((r) => setTimeout(r, opts.drainMs ?? 0));
+        // DRAIN_MS (deployment setting) keeps serving with /ready 503 so the Service stops routing first.
+        const drainMs = Number(process.env.DRAIN_MS ?? opts.drainMs ?? 0);
+        await new Promise((r) => setTimeout(r, Number.isFinite(drainMs) && drainMs >= 0 ? Math.min(drainMs, 30_000) : 0));
         await app.close();
         for (const fn of closers.reverse()) await fn();
         app.log.info('shutdown complete');

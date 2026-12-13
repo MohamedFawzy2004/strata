@@ -1,13 +1,9 @@
-**/node_modules
-**/.data
-**/data
-**/*.log
-.git
-.github
-docs
-deploy
-tests
-scripts
-*.md
-.env
-.env.*
+# Build context allow-list: only manifests, sources and migrations reach the image.
+**
+!package.json
+!package-lock.json
+!packages/kit/package.json
+!packages/kit/src/**
+!services/*/package.json
+!services/*/src/**
+!services/*/migrations/**
