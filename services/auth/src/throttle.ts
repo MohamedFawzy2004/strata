@@ -26,9 +26,17 @@ export class LoginThrottle {
     const list = this.recent(key, now);
     if (list.length >= this.limit) return undefined;
     if (!this.attempts.has(key) && this.attempts.size >= this.maxKeys) {
-      // Never evict a key that is still inside its window: prune only expired keys, then fail closed.
-      for (const k of [...this.attempts.keys()]) this.recent(k, now);
-      if (this.attempts.size >= this.maxKeys) return undefined;
+      // Make room by evicting the oldest key that is NOT currently throttled (expired keys disappear too).
+      // Throttled keys are never evicted; only if every tracked key is throttled do we refuse new keys.
+      let freed = false;
+      for (const k of this.attempts.keys()) {
+        if (this.recent(k, now).length < this.limit) {
+          this.attempts.delete(k);
+          freed = true;
+          break;
+        }
+      }
+      if (!freed) return undefined;
     }
     list.push(now);
     this.attempts.set(key, list);

@@ -137,11 +137,20 @@ describe('login throttle (security review fix)', () => {
     assert.ok(t.reserve('a', 20_000) !== undefined, 'window expired');
     t.succeed('a');
     assert.equal(t.size(), 0);
-    for (const k of ['k1', 'k2', 'k3']) assert.ok(t.reserve(k, 30_000) !== undefined);
-    assert.equal(t.reserve('k4', 30_000), undefined, 'full of active keys: fail closed, never evict a throttled key');
+    // k1 is throttled (2 failures = limit); k2, k3 are not.
+    t.reserve('k1', 30_000);
+    t.reserve('k1', 30_001);
+    t.reserve('k2', 30_002);
+    t.reserve('k3', 30_003);
+    assert.ok(t.reserve('k4', 30_004) !== undefined, 'a new key evicts the oldest non-throttled key');
     assert.equal(t.size(), 3);
-    assert.ok(t.reserve('k4', 50_000) !== undefined, 'expired keys are pruned to make room');
-    assert.equal(t.size(), 1);
+    assert.equal(t.reserve('k1', 30_005), undefined, 'the throttled key survived eviction');
+    // When every tracked key is throttled, new keys are refused rather than evicting a throttled one.
+    const full = new LoginThrottle(10, 1, 2);
+    full.reserve('x', 0);
+    full.reserve('y', 0);
+    assert.equal(full.reserve('z', 1), undefined);
+    assert.ok(full.reserve('z', 20_000) !== undefined, 'expired keys free space');
   });
 });
 
