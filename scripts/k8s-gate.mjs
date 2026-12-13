@@ -13,7 +13,7 @@ import { execFileSync, spawn } from 'node:child_process';
 const NS = ['--context', 'strata', '-n', 'strata'];
 const DEPLOYMENTS = { auth: 7101, metadata: 7102, registry: 7104, replication: 7105 };
 const stepsArg = process.argv.indexOf('--steps');
-const STEPS = stepsArg > 0 ? process.argv[stepsArg + 1].split(',') : ['inventory', 'flow', 'restart', 'persistence', 'readiness', 'scaling', 'storage-loss'];
+const STEPS = stepsArg > 0 ? process.argv[stepsArg + 1].split(',') : ['inventory', 'flow', 'restart', 'container-exit', 'persistence', 'readiness', 'scaling', 'storage-loss'];
 const t0 = Date.now();
 const stamp = () => `${new Date().toISOString()} (+${((Date.now() - t0) / 1000).toFixed(1)} s)`;
 const results = [];
@@ -155,6 +155,10 @@ const STEP = {
     const n = await nodes();
     check(n.length === 3 && n.every((x) => x.status === 'UP' && x.base_url === `http://${x.id}.storage.strata.svc.cluster.local:7103`),
       `Registry: storage-0..2 UP under their ordinal DNS names (${n.map((x) => `${x.id}@${x.base_url.replace('http://', '').split('.')[0]}`).join(', ')})`);
+    const regCm = kjson('get', 'configmap', 'registry-config').data;
+    const stCm = kjson('get', 'configmap', 'storage-config').data;
+    check(regCm.HEARTBEAT_SECONDS === '5' && regCm.NODE_DOWN_SECONDS === '15' && stCm.HEARTBEAT_SECONDS === '5',
+      `failure detector configured by ConfigMap: heartbeat ${stCm.HEARTBEAT_SECONDS} s (storage), expiry ${regCm.NODE_DOWN_SECONDS} s, sweep ${regCm.SWEEP_MS} ms (registry)`);
     const dns = inPod(`
       const { lookup } = await import('node:dns/promises');
       out(await Promise.all([0, 1, 2].map(async (i) => (await lookup('storage-' + i + '.storage.strata.svc.cluster.local')).address)));`);
@@ -192,15 +196,38 @@ const STEP = {
     }
   },
 
+  async ['container-exit']() {
+    const name = 'storage-1';
+    const p0 = pods().find((p) => p.metadata.name === name);
+    const r0 = p0.status.containerStatuses[0].restartCount;
+    console.log(`  SIGTERM to PID 1 in ${name} (controlled exit; restartPolicy Always)  ${stamp()}`);
+    try { k('exec', name, '--', 'node', '-e', 'process.kill(1, "SIGTERM")'); } catch { /* the exec may end with the container */ }
+    const p1 = await until(`${name} container restarted`, () => {
+      const p = pods().find((x) => x.metadata.name === name);
+      return p && p.status.containerStatuses?.[0]?.restartCount > r0 && isReady(p) ? p : undefined;
+    }, 120_000, 1500);
+    const last = p1.status.containerStatuses[0].lastState?.terminated;
+    check(p1.metadata.uid === p0.metadata.uid, `${name}: same pod UID after the container exit (${p0.metadata.uid.slice(0, 8)})`);
+    check(p1.status.containerStatuses[0].restartCount === r0 + 1, `${name}: restart count ${r0} -> ${p1.status.containerStatuses[0].restartCount}; last exit code ${last?.exitCode} (${last?.reason})`);
+    const d = downloadSha();
+    check(d.status === 200 && d.sha === FIXTURE_SHA, `${name} back Ready with its PVC data; download sha256 matches`);
+  },
+
   async persistence() {
     const before = await nodes();
     const victims = ['metadata-db-0', 'storage-0', 'storage-1', 'storage-2'];
+    const uid = () => Object.fromEntries(pods().filter((p) => victims.includes(p.metadata.name)).map((p) => [p.metadata.name, p.metadata.uid]));
+    const pvcUid = () => Object.fromEntries(kjson('get', 'pvc').items.map((p) => [p.metadata.name, p.metadata.uid]));
+    const [uidBefore, pvcBefore] = [uid(), pvcUid()];
     console.log(`  deleting ${victims.join(', ')}  ${stamp()}`);
     k('delete', 'pod', ...victims, '--wait=true');
     await waitReady('metadata-db', 1);
     await waitReady('storage', 3);
     await waitReady('metadata', 2);
     await until('all 3 storage nodes re-registered', async () => (await nodes()).every((n) => n.status === 'UP' && n.epoch > before.find((b) => b.id === n.id).epoch), 60_000, 2000);
+    const uidAfter = uid();
+    check(victims.every((v) => uidAfter[v] && uidAfter[v] !== uidBefore[v]), `recreated pods keep their names with new UIDs (${victims.map((v) => `${v}:${uidBefore[v].slice(0, 8)}->${uidAfter[v].slice(0, 8)}`).join(' ')})`);
+    check(JSON.stringify(pvcUid()) === JSON.stringify(pvcBefore), `all ${Object.keys(pvcBefore).length} PVCs retained (same UIDs) across the pod recreation`);
     const after = await nodes();
     check(after.every((n) => n.epoch > before.find((b) => b.id === n.id).epoch), `storage nodes re-registered with new epochs (${after.map((n) => `${n.id}:${before.find((b) => b.id === n.id).epoch}->${n.epoch}`).join(' ')})`);
     const m = manifest();
@@ -255,6 +282,11 @@ const STEP = {
       return n.status === 'DOWN' && n.failure_epoch > before.failure_epoch ? n : undefined;
     }, 60_000, 500);
     const gap = (Date.parse(down.status_changed_at) - Date.parse(down.last_seen)) / 1000;
+    await sleep(3000); // both Registry pods keep sweeping; a second transition would show up here
+    const sinceS = `${Math.ceil((Date.now() - t) / 1000) + 5}s`;
+    const transitions = readyOf('registry').map((p) => k('logs', p.metadata.name, `--since=${sinceS}`).split('\n')
+      .filter((l) => l.includes('"event":"node_down"') && l.includes('"node_id":"storage-2"')).length);
+    check(transitions.reduce((a, b) => a + b, 0) === 1, `exactly one DOWN transition for failure epoch ${down.failure_epoch} across both Registry pods (${transitions.join('+')})`);
     check(gap >= 15 && gap <= 17, `storage-2 DOWN recorded ${gap} s after its last heartbeat (${((Date.now() - t) / 1000).toFixed(1)} s after scale-down)`);
     await until('chunks repaired onto storage-0/1', () => manifest().every((c) => c.replicas.join() === 'storage-0,storage-1'), 90_000, 2000);
     const repairedS = ((Date.now() - t) / 1000).toFixed(1);
