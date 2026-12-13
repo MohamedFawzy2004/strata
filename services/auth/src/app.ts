@@ -62,6 +62,7 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
     version: '1.0.0',
     description: 'Identity and access: registration, login, refresh rotation and token verification.',
     readiness: () => state.check(),
+    acceptingTraffic: () => state.migrated,
     readySentinel: cfg.readySentinel,
     bodyLimit: 16 * 1024,
   });

@@ -164,3 +164,16 @@ describe('failure detection and NodeDown delivery', () => {
     assert.equal(metricValue(metrics, 'strata_node_up', { node_id: 'storage-2' }), 0);
   });
 });
+
+describe('startup gate (found in the M1 five-process run)', () => {
+  test('before migrations finish, business routes answer 503 NOT_READY; liveness stays 200', async () => {
+    const cold = await buildApp(cfg, pool, new PgState(pool, MIGRATIONS, 7104)); // never migrated
+    const list = await cold.app.inject({ method: 'GET', url: '/nodes', headers: { 'x-strata-operator-token': OPERATOR } });
+    assert.equal(list.statusCode, 503);
+    assert.equal(list.json().error.code, 'NOT_READY');
+    assert.equal(list.headers['retry-after'], '1');
+    assert.equal((await cold.app.inject({ method: 'GET', url: '/health' })).statusCode, 200);
+    assert.equal((await cold.app.inject({ method: 'GET', url: '/ready' })).statusCode, 503);
+    await cold.app.close();
+  });
+});

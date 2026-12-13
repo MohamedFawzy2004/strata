@@ -29,6 +29,11 @@ export interface ServiceOptions {
   operatorToken?: string;
   /** Milliseconds to keep serving after SIGTERM while readiness reports 503. */
   drainMs?: number;
+  /**
+   * Business routes answer 503 NOT_READY until this returns true (e.g. migrations applied).
+   * The process listens early so liveness and readiness are observable during startup.
+   */
+  acceptingTraffic?: () => boolean;
 }
 
 export interface Service {
@@ -121,9 +126,15 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
     },
   });
 
+  const OPS = new Set(['/health', '/ready', '/metrics', '/openapi.json']);
   app.addHook('onRequest', async (req, reply) => {
     req.strataStart = process.hrtime.bigint();
     reply.header('x-request-id', req.id);
+    if (opts.acceptingTraffic && !opts.acceptingTraffic() && !OPS.has(req.url.split('?')[0]!)) {
+      return reply.status(503).header('retry-after', '1').send(
+        fail(opts.service, req.id, 'NOT_READY', 'Service is starting; schema migrations are not applied yet.'),
+      );
+    }
   });
 
   app.addHook('onResponse', async (req, reply) => {

@@ -79,6 +79,7 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
     version: '1.0.0',
     description: 'Storage membership: registration, heartbeats, DOWN detection and NodeDown notification.',
     readiness: () => state.check(),
+    acceptingTraffic: () => state.migrated,
     readySentinel: cfg.readySentinel,
     callerTokens: cfg.callerTokens,
     operatorToken: cfg.operatorToken,

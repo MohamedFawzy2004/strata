@@ -21,7 +21,9 @@
     "dev:db:up": "docker compose --env-file .env -f deploy/compose.yaml up -d --wait",
     "dev:db:down": "docker compose --env-file .env -f deploy/compose.yaml stop",
     "dev:up": "node scripts/dev-up.mjs",
-    "doctor": "node scripts/doctor.mjs"
+    "doctor": "node scripts/doctor.mjs",
+    "dev:down": "node scripts/dev-down.mjs",
+    "gate:ops": "node scripts/gate-ops.mjs"
   },
   "devDependencies": {
     "@types/node": "24.19.5",

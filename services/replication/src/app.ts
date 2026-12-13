@@ -73,6 +73,7 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
     version: '1.0.0',
     description: 'Placement, re-replication after NodeDown events, retries and integrity checks.',
     readiness: () => state.check(),
+    acceptingTraffic: () => state.migrated,
     readySentinel: cfg.readySentinel,
     callerTokens: cfg.callerTokens,
     operatorToken: cfg.operatorToken,

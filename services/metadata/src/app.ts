@@ -98,6 +98,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
     version: '1.0.0',
     description: 'Files, chunk catalog and replica locations. Entry point for upload and download.',
     readiness: () => state.check(),
+    acceptingTraffic: () => state.migrated,
     readySentinel: cfg.readySentinel,
     callerTokens: cfg.callerTokens,
     operatorToken: cfg.operatorToken,
