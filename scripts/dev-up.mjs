@@ -29,7 +29,7 @@ const db = (svc, port) => `postgres://${svc}:${encodeURIComponent(need(`${svc.to
 const url = (port) => `http://${host}:${port}`;
 const T = { metadata: need('TOKEN_METADATA'), replication: need('TOKEN_REPLICATION'), registry: need('TOKEN_REGISTRY'), storage: need('TOKEN_STORAGE') };
 const tokens = (...names) => names.map((n) => `${n}=${T[n]}`).join(',');
-const PORTS = { auth: 7101, metadata: 7102, registry: 7104, replication: 7105, storage: [7110, 7111, 7112] };
+const PORTS = { auth: 7101, metadata: 7102, registry: 7104, replication: 7105, registryB: 7106, replicationB: 7107, storage: [7110, 7111, 7112] };
 const common = { HOST: '127.0.0.1', NODE_ENV: 'development', OPERATOR_TOKEN: need('OPERATOR_TOKEN'), LOG_LEVEL: process.env.LOG_LEVEL ?? 'info' };
 const storageUrls = PORTS.storage.map((p, i) => `storage-${i}=${url(p)}`).join(',');
 
@@ -56,6 +56,22 @@ const services = [
       REPLICATION_URL: url(PORTS.replication), STRATA_SELF_TOKEN: T.metadata, STRATA_CALLER_TOKENS: tokens('replication'),
     },
   },
+  // --ha: a second Registry and a second Replication process on the SAME databases, as two K8s pods would be.
+  // B instances talk to each other, so NodeDown delivery and repair run through both pods.
+  {
+    name: 'registry-b', dir: 'services/registry', extra: true,
+    env: {
+      PORT: PORTS.registryB, DATABASE_URL: db('registry', 55444), NODE_URLS: storageUrls, REPLICATION_URL: url(PORTS.replicationB),
+      STRATA_SELF_TOKEN: T.registry, STRATA_CALLER_TOKENS: tokens('storage', 'metadata', 'replication'),
+    },
+  },
+  {
+    name: 'replication-b', dir: 'services/replication', extra: true,
+    env: {
+      PORT: PORTS.replicationB, DATABASE_URL: db('replication', 55445), REGISTRY_URL: url(PORTS.registryB), METADATA_URL: url(PORTS.metadata),
+      STRATA_SELF_TOKEN: T.replication, STRATA_CALLER_TOKENS: tokens('metadata', 'registry'),
+    },
+  },
   ...PORTS.storage.map((port, i) => ({
     name: `storage-${i}`, dir: 'services/storage',
     env: {
@@ -69,7 +85,8 @@ const services = [
 // and merges them into the existing PID file.
 const onlyIdx = process.argv.indexOf('--only');
 const only = onlyIdx > 0 ? new Set(process.argv[onlyIdx + 1].split(',')) : undefined;
-const selected = only ? services.filter((s) => only.has(s.name)) : services;
+const ha = process.argv.includes('--ha');
+const selected = only ? services.filter((s) => only.has(s.name)) : services.filter((s) => ha || !s.extra);
 if (only && selected.length !== only.size) {
   console.error(`--only expects names from: ${services.map((s) => s.name).join(', ')}`);
   process.exit(1);
@@ -85,7 +102,8 @@ for (const s of selected) {
   const base = Object.fromEntries(['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'TEMP', 'TMP', 'HOME', 'USERPROFILE'].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
   const child = spawn(process.execPath, ['src/main.ts'], {
     cwd: join(root, s.dir),
-    env: { ...base, ...common, ...Object.fromEntries(Object.entries(s.env).map(([k, v]) => [k, String(v)])) },
+    // HOSTNAME labels logs and metrics with the process name (pod label), e.g. replication vs replication-b.
+    env: { ...base, ...common, HOSTNAME: s.name, ...Object.fromEntries(Object.entries(s.env).map(([k, v]) => [k, String(v)])) },
     stdio: ['ignore', out, out],
   });
   children.push({ name: s.name, pid: child.pid, port: s.env.PORT, proc: child });
