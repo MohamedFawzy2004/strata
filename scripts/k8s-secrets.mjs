@@ -34,7 +34,8 @@ const secrets = {
   'metadata-db': { POSTGRES_PASSWORD: need('METADATA_DB_PASSWORD') },
   'registry-db': { POSTGRES_PASSWORD: need('REGISTRY_DB_PASSWORD') },
   'replication-db': { POSTGRES_PASSWORD: need('REPLICATION_DB_PASSWORD') },
-  'auth-secrets': { DATABASE_URL: dbUrl('auth'), JWT_SECRET: need('JWT_SECRET'), OPERATOR_TOKEN: operator },
+  // Auth has no operator endpoints, so it never receives the operator token.
+  'auth-secrets': { DATABASE_URL: dbUrl('auth'), JWT_SECRET: need('JWT_SECRET') },
   'metadata-secrets': { DATABASE_URL: dbUrl('metadata'), STRATA_SELF_TOKEN: T.metadata, STRATA_CALLER_TOKENS: callers('replication'), OPERATOR_TOKEN: operator },
   'registry-secrets': { DATABASE_URL: dbUrl('registry'), STRATA_SELF_TOKEN: T.registry, STRATA_CALLER_TOKENS: callers('storage', 'metadata', 'replication'), OPERATOR_TOKEN: operator },
   'replication-secrets': { DATABASE_URL: dbUrl('replication'), STRATA_SELF_TOKEN: T.replication, STRATA_CALLER_TOKENS: callers('metadata', 'registry'), OPERATOR_TOKEN: operator },

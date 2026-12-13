@@ -69,3 +69,10 @@ node scripts/k8s-gate.mjs
   (384Mi for Metadata, which buffers uploads up to 32 MiB) and 192Mi for each database.
 - **Storage identity:** `NODE_ID` comes from the pod name and `BASE_URL` from its ordinal DNS name.
   Registry's `NODE_URLS` allow-list must match it exactly, or registration is refused.
+
+## Known limitation: one operator token
+
+Metadata, Registry, Replication and Storage verify the same `OPERATOR_TOKEN`. A compromised pod of
+any of them reveals a credential that the other three also accept. Auth has no operator endpoints
+and does not receive it. A stronger design would store only a hash of the token in each service (verify-only)
+or give each service its own operator token.

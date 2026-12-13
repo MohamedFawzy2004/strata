@@ -30,7 +30,8 @@ const url = (port) => `http://${host}:${port}`;
 const T = { metadata: need('TOKEN_METADATA'), replication: need('TOKEN_REPLICATION'), registry: need('TOKEN_REGISTRY'), storage: need('TOKEN_STORAGE') };
 const tokens = (...names) => names.map((n) => `${n}=${T[n]}`).join(',');
 const PORTS = { auth: 7101, metadata: 7102, registry: 7104, replication: 7105, registryB: 7106, replicationB: 7107, storage: [7110, 7111, 7112] };
-const common = { HOST: '127.0.0.1', NODE_ENV: 'development', OPERATOR_TOKEN: need('OPERATOR_TOKEN'), LOG_LEVEL: process.env.LOG_LEVEL ?? 'info' };
+const common = { HOST: '127.0.0.1', NODE_ENV: 'development', LOG_LEVEL: process.env.LOG_LEVEL ?? 'info' };
+const OPERATOR = need('OPERATOR_TOKEN'); // only services with operator endpoints get it (not Auth)
 const storageUrls = PORTS.storage.map((p, i) => `storage-${i}=${url(p)}`).join(',');
 
 const services = [
@@ -38,21 +39,21 @@ const services = [
   {
     name: 'registry', dir: 'services/registry',
     env: {
-      PORT: PORTS.registry, DATABASE_URL: db('registry', 55444), NODE_URLS: storageUrls, REPLICATION_URL: url(PORTS.replication),
+      OPERATOR_TOKEN: OPERATOR, PORT: PORTS.registry, DATABASE_URL: db('registry', 55444), NODE_URLS: storageUrls, REPLICATION_URL: url(PORTS.replication),
       STRATA_SELF_TOKEN: T.registry, STRATA_CALLER_TOKENS: tokens('storage', 'metadata', 'replication'),
     },
   },
   {
     name: 'replication', dir: 'services/replication',
     env: {
-      PORT: PORTS.replication, DATABASE_URL: db('replication', 55445), REGISTRY_URL: url(PORTS.registry), METADATA_URL: url(PORTS.metadata),
+      OPERATOR_TOKEN: OPERATOR, PORT: PORTS.replication, DATABASE_URL: db('replication', 55445), REGISTRY_URL: url(PORTS.registry), METADATA_URL: url(PORTS.metadata),
       STRATA_SELF_TOKEN: T.replication, STRATA_CALLER_TOKENS: tokens('metadata', 'registry'),
     },
   },
   {
     name: 'metadata', dir: 'services/metadata',
     env: {
-      PORT: PORTS.metadata, DATABASE_URL: db('metadata', 55442), AUTH_URL: url(PORTS.auth), REGISTRY_URL: url(PORTS.registry),
+      OPERATOR_TOKEN: OPERATOR, PORT: PORTS.metadata, DATABASE_URL: db('metadata', 55442), AUTH_URL: url(PORTS.auth), REGISTRY_URL: url(PORTS.registry),
       REPLICATION_URL: url(PORTS.replication), STRATA_SELF_TOKEN: T.metadata, STRATA_CALLER_TOKENS: tokens('replication'),
     },
   },
@@ -61,21 +62,21 @@ const services = [
   {
     name: 'registry-b', dir: 'services/registry', extra: true,
     env: {
-      PORT: PORTS.registryB, DATABASE_URL: db('registry', 55444), NODE_URLS: storageUrls, REPLICATION_URL: url(PORTS.replicationB),
+      OPERATOR_TOKEN: OPERATOR, PORT: PORTS.registryB, DATABASE_URL: db('registry', 55444), NODE_URLS: storageUrls, REPLICATION_URL: url(PORTS.replicationB),
       STRATA_SELF_TOKEN: T.registry, STRATA_CALLER_TOKENS: tokens('storage', 'metadata', 'replication'),
     },
   },
   {
     name: 'replication-b', dir: 'services/replication', extra: true,
     env: {
-      PORT: PORTS.replicationB, DATABASE_URL: db('replication', 55445), REGISTRY_URL: url(PORTS.registryB), METADATA_URL: url(PORTS.metadata),
+      OPERATOR_TOKEN: OPERATOR, PORT: PORTS.replicationB, DATABASE_URL: db('replication', 55445), REGISTRY_URL: url(PORTS.registryB), METADATA_URL: url(PORTS.metadata),
       STRATA_SELF_TOKEN: T.replication, STRATA_CALLER_TOKENS: tokens('metadata', 'registry'),
     },
   },
   ...PORTS.storage.map((port, i) => ({
     name: `storage-${i}`, dir: 'services/storage',
     env: {
-      PORT: port, NODE_ID: `storage-${i}`, DATA_DIR: join(root, 'data', `storage-${i}`), REGISTRY_URL: url(PORTS.registry), BASE_URL: url(port),
+      OPERATOR_TOKEN: OPERATOR, PORT: port, NODE_ID: `storage-${i}`, DATA_DIR: join(root, 'data', `storage-${i}`), REGISTRY_URL: url(PORTS.registry), BASE_URL: url(port),
       STRATA_SELF_TOKEN: T.storage, STRATA_CALLER_TOKENS: tokens('metadata', 'replication'),
     },
   })),
