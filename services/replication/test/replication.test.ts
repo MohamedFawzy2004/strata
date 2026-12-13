@@ -1,0 +1,320 @@
+// Replication tests: real PostgreSQL for the service's own state, and one in-process fake that plays
+// Registry (GET /nodes), Metadata (replica views, conditional PUT, X01 reverse lookup) and three
+// storage nodes. Background loops are not started; each step is driven explicitly.
+import { after, before, beforeEach, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import pg from 'pg';
+import { PgState } from '@strata/kit';
+import { freshDatabase, metricValue, silentLog } from '../../../tests/support/env.ts';
+import { buildApp, loadConfig, MIGRATIONS } from '../src/app.ts';
+
+const META = 'metadata-token-0123456789';
+const REG = 'registry-token-0123456789';
+const SELF = 'replication-token-0123456789';
+const OPERATOR = 'operator-token-0123456789';
+const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+
+// ---------------------------------------------------------------- fake world
+interface FakeChunk { file_id: number; chunk_no: number; size: number; hash: string; version: number; expected_rf: number; replicas: string[]; file_status: string }
+const world = {
+  status: new Map<string, 'UP' | 'DOWN'>(),
+  objects: new Map<string, Map<number, Buffer>>(),
+  chunks: new Map<number, FakeChunk>(),
+  staleOnce: new Set<number>(),
+  failPuts: new Set<string>(),
+  puts: [] as string[],
+};
+function resetWorld() {
+  for (const id of ['storage-0', 'storage-1', 'storage-2']) {
+    world.status.set(id, 'UP');
+    world.objects.set(id, new Map());
+  }
+  world.chunks.clear();
+  world.staleOnce.clear();
+  world.failPuts.clear();
+  world.puts.length = 0;
+}
+
+const send = (res: ServerResponse, status: number, data: unknown) =>
+  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(
+    status < 400 ? { success: true, data, meta: {} } : { success: false, error: data, meta: {} },
+  ));
+const view = (id: number, c: FakeChunk) => ({
+  chunk_id: id, file_id: c.file_id, chunk_no: c.chunk_no, hash: c.hash, size: c.size, version: c.version,
+  file_status: c.file_status, expected_rf: c.expected_rf, replicas: c.replicas.map((node_id) => ({ node_id, state: 'VERIFIED' })),
+});
+
+const fake = createServer((req: IncomingMessage, res) => {
+  const chunks: Buffer[] = [];
+  req.on('data', (c: Buffer) => chunks.push(c));
+  req.on('end', () => {
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url!, 'http://fake');
+    let m: RegExpExecArray | null;
+    if (url.pathname === '/nodes') {
+      return send(res, 200, { nodes: [...world.status].map(([id, status]) => ({ id, status, base_url: `${base}/s/${id}` })) });
+    }
+    if (url.pathname === '/internal/chunks') {
+      const after = Number(url.searchParams.get('after_id') ?? 0);
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      const node = url.searchParams.get('node_id');
+      const file = url.searchParams.get('file_id');
+      const through = Number(url.searchParams.get('through_id') ?? Math.max(0, ...world.chunks.keys()));
+      const items = [...world.chunks]
+        .filter(([id, c]) => id > after && id <= through && c.file_status === 'AVAILABLE')
+        .filter(([, c]) => !node || c.replicas.includes(node))
+        .filter(([, c]) => !file || c.file_id === Number(file))
+        .sort((a, b) => a[0] - b[0]).slice(0, limit)
+        .map(([id, c]) => ({ ...view(id, c), replicas: [...c.replicas] }));
+      return send(res, 200, { items, through_id: through, next_cursor: items.length === limit ? items.at(-1)!.chunk_id : null });
+    }
+    if ((m = /^\/chunks\/(\d+)\/replicas$/.exec(url.pathname))) {
+      const id = Number(m[1]);
+      const c = world.chunks.get(id);
+      if (!c) return send(res, 404, { code: 'NOT_FOUND', message: 'no chunk' });
+      if (req.method === 'GET') return send(res, 200, view(id, c));
+      const b = JSON.parse(body.toString()) as { expected_version: number; replicas: string[]; hash?: string };
+      if (c.file_status !== 'AVAILABLE') return send(res, 409, { code: 'FILE_NOT_AVAILABLE', message: 'deleted' });
+      if (world.staleOnce.delete(id)) {
+        c.version++; // a concurrent writer won the race
+        return send(res, 409, { code: 'STALE_VERSION', message: 'stale' });
+      }
+      if (b.expected_version !== c.version) return send(res, 409, { code: 'STALE_VERSION', message: 'stale' });
+      c.replicas = [...b.replicas].sort();
+      c.version++;
+      return send(res, 200, view(id, c));
+    }
+    if ((m = /^\/s\/(storage-\d)\/objects\/(\d+)$/.exec(url.pathname))) {
+      const [node, id] = [m[1]!, Number(m[2])];
+      const store = world.objects.get(node)!;
+      if (world.status.get(node) === 'DOWN') return void res.destroy();
+      if (req.method === 'GET') {
+        const b = store.get(id);
+        if (!b) return send(res, 404, { code: 'OBJECT_NOT_FOUND', message: 'missing' });
+        return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(b);
+      }
+      world.puts.push(`${node}:${id}`);
+      if (world.failPuts.has(node)) return send(res, 500, { code: 'DISK_ERROR', message: 'injected' });
+      if (sha(body) !== req.headers['x-chunk-sha256']) return send(res, 400, { code: 'DIGEST_MISMATCH', message: 'bad' });
+      store.set(id, body);
+      return send(res, 201, { chunk_id: id });
+    }
+    send(res, 404, { code: 'ROUTE_NOT_FOUND', message: req.url });
+  });
+});
+await new Promise<void>((r) => fake.listen(0, '127.0.0.1', r));
+const base = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+
+/** Seeds one file of `n` chunks placed by rotation over storage-0..2 (chunk n -> n mod 3, n+1 mod 3). */
+function seedFile(fileId: number, firstChunkId: number, n: number, rf = 2) {
+  const ids: number[] = [];
+  for (let no = 0; no < n; no++) {
+    const id = firstChunkId + no;
+    const bytes = Buffer.from(`file ${fileId} chunk ${no} `.repeat(50));
+    const replicas = Array.from({ length: rf }, (_, i) => `storage-${(no + i) % 3}`).sort();
+    for (const r of replicas) world.objects.get(r)!.set(id, bytes);
+    world.chunks.set(id, { file_id: fileId, chunk_no: no, size: bytes.length, hash: sha(bytes), version: 1, expected_rf: rf, replicas, file_status: 'AVAILABLE' });
+    ids.push(id);
+  }
+  return ids;
+}
+
+// ---------------------------------------------------------------- service under test
+const db = await freshDatabase('replication', 'unit');
+const cfg = loadConfig({
+  DATABASE_URL: db.url,
+  REGISTRY_URL: base,
+  METADATA_URL: base,
+  STRATA_SELF_TOKEN: SELF,
+  STRATA_CALLER_TOKENS: `metadata=${META},registry=${REG}`,
+  OPERATOR_TOKEN: OPERATOR,
+  REPLICATION_FACTOR: '2',
+  MAX_ATTEMPTS: '3',
+});
+const pool = new pg.Pool({ connectionString: db.url, max: 5 });
+const state = new PgState(pool, MIGRATIONS, 7105);
+const svc = await buildApp(cfg, pool, state);
+const app = svc.app;
+const metadataCaller = { 'x-strata-caller': 'metadata', 'x-strata-token': META };
+const registryCaller = { 'x-strata-caller': 'registry', 'x-strata-token': REG };
+const operator = { 'x-strata-operator-token': OPERATOR };
+
+before(async () => state.migrateWithRetry(silentLog));
+beforeEach(async () => {
+  resetWorld();
+  await pool.query('TRUNCATE replication_tasks, node_down_inbox, integrity_scans');
+});
+after(async () => {
+  await app.close();
+  await pool.end();
+  await db.drop();
+  fake.close();
+});
+
+const tasks = async () =>
+  (await pool.query<{ chunk_id: string; status: string; cause: string; source_node: string | null; target_node: string | null; last_error: string | null; attempts: number }>(
+    'SELECT chunk_id, status, cause, source_node, target_node, last_error, attempts FROM replication_tasks ORDER BY chunk_id',
+  )).rows;
+const nodeDown = (node_id: string, event_id = randomUUID(), failure_epoch = 1) =>
+  app.inject({ method: 'POST', url: '/replication/node-down', headers: registryCaller, payload: { event_id, node_id, failure_epoch } });
+
+describe('placement', () => {
+  test('rotates by chunk_no over sorted UP nodes and returns RF distinct nodes', async () => {
+    const plan = async (chunk_no: number) =>
+      (await app.inject({ method: 'POST', url: '/replication/plan', headers: metadataCaller, payload: { chunk_id: 100 + chunk_no, size: 10, chunk_no } })).json().data.target_nodes;
+    assert.deepEqual(await plan(0), ['storage-0', 'storage-1']);
+    assert.deepEqual(await plan(1), ['storage-1', 'storage-2']);
+    assert.deepEqual(await plan(2), ['storage-2', 'storage-0']);
+    world.status.set('storage-2', 'DOWN');
+    assert.deepEqual(await plan(2), ['storage-0', 'storage-1'], 'DOWN nodes are never chosen');
+  });
+
+  test('fewer UP nodes than RF is 503 INSUFFICIENT_NODES; only Metadata may plan', async () => {
+    world.status.set('storage-1', 'DOWN');
+    world.status.set('storage-2', 'DOWN');
+    const res = await app.inject({ method: 'POST', url: '/replication/plan', headers: metadataCaller, payload: { chunk_id: 1, size: 10 } });
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.json().error.code, 'INSUFFICIENT_NODES');
+    const wrong = await app.inject({ method: 'POST', url: '/replication/plan', headers: registryCaller, payload: { chunk_id: 1, size: 10 } });
+    assert.equal(wrong.statusCode, 403);
+  });
+});
+
+describe('NodeDown event handling', () => {
+  test('event is accepted with 202, duplicates are acknowledged without new work', async () => {
+    const id = randomUUID();
+    const first = await nodeDown('storage-2', id);
+    assert.equal(first.statusCode, 202);
+    assert.equal(first.json().data.duplicate, false);
+    const again = await nodeDown('storage-2', id);
+    assert.equal(again.statusCode, 202);
+    assert.equal(again.json().data.duplicate, true);
+    const n = await pool.query('SELECT count(*)::int AS n FROM node_down_inbox');
+    assert.equal(n.rows[0].n, 1);
+    const forged = await app.inject({ method: 'POST', url: '/replication/node-down', headers: metadataCaller, payload: { event_id: randomUUID(), node_id: 'storage-2', failure_epoch: 1 } });
+    assert.equal(forged.statusCode, 403, 'only the Registry may emit NodeDown');
+  });
+
+  test('fixture scenario: storage-2 lost -> exactly 4 repairs -> every chunk back on (storage-0, storage-1)', async () => {
+    const ids = seedFile(1, 1, 6);
+    world.status.set('storage-2', 'DOWN');
+    await nodeDown('storage-2');
+    assert.equal(await svc.scanInboxOnce(), 4, 'chunks 1, 2, 4, 5 had a replica on storage-2');
+    assert.equal(await svc.scanInboxOnce(), 0, 'scan is complete and idempotent');
+    await nodeDown('storage-2'); // a second event for the same failure adds no work
+    await svc.scanInboxOnce();
+    assert.equal((await tasks()).length, 4);
+
+    assert.equal(await svc.runTasksOnce(), 4);
+    const done = await tasks();
+    assert.ok(done.every((t) => t.status === 'SUCCEEDED' && t.cause === 'NODE_DOWN'), JSON.stringify(done));
+    for (const id of ids) {
+      const c = world.chunks.get(id)!;
+      assert.deepEqual(c.replicas, ['storage-0', 'storage-1'], `chunk ${id}`);
+      for (const r of c.replicas) assert.equal(sha(world.objects.get(r)!.get(id)!), c.hash, 'target holds verified bytes');
+    }
+    const text = (await app.inject({ method: 'GET', url: '/metrics' })).body;
+    assert.equal(metricValue(text, 'strata_repairs_total', { result: 'success' }), 4);
+  });
+});
+
+describe('repair safety', () => {
+  test('a corrupt only-source is never copied: NO_VALID_SOURCE, nothing written', async () => {
+    const [id] = seedFile(2, 50, 1); // replicas storage-0, storage-1
+    world.objects.get('storage-0')!.set(id!, Buffer.from('bit rot'));
+    world.status.set('storage-1', 'DOWN');
+    await nodeDown('storage-1');
+    await svc.scanInboxOnce();
+    await svc.runTasksOnce();
+    const [t] = await tasks();
+    assert.equal(t!.status, 'RETRY_WAIT');
+    assert.equal(t!.last_error, 'NO_VALID_SOURCE');
+    assert.deepEqual(world.puts, [], 'no PUT to any target');
+  });
+
+  test('STALE_VERSION on commit re-reads and re-plans once, then succeeds', async () => {
+    const [id] = seedFile(3, 60, 2).slice(1); // chunk_no 1 -> storage-1, storage-2
+    world.status.set('storage-2', 'DOWN');
+    world.staleOnce.add(id!);
+    await nodeDown('storage-2');
+    await svc.scanInboxOnce();
+    await svc.runTasksOnce();
+    const t = (await tasks()).find((x) => Number(x.chunk_id) === id)!;
+    assert.equal(t.status, 'SUCCEEDED');
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
+  });
+
+  test('a file deleted meanwhile cancels the task instead of resurrecting it', async () => {
+    const [id] = seedFile(4, 70, 2).slice(1);
+    world.status.set('storage-2', 'DOWN');
+    await nodeDown('storage-2');
+    await svc.scanInboxOnce();
+    world.chunks.get(id!)!.file_status = 'DELETED';
+    await svc.runTasksOnce();
+    const t = (await tasks()).find((x) => Number(x.chunk_id) === id)!;
+    assert.equal(t.status, 'CANCELLED');
+  });
+
+  test('failing targets retry with backoff and stop at MAX_ATTEMPTS as FAILED', async () => {
+    seedFile(5, 80, 2);
+    world.status.set('storage-2', 'DOWN');
+    world.failPuts.add('storage-0');
+    await nodeDown('storage-2');
+    await svc.scanInboxOnce();
+    for (let i = 0; i < 3; i++) {
+      await svc.runTasksOnce();
+      const row = (await pool.query("SELECT status, next_run_at > now() AS later FROM replication_tasks WHERE chunk_id = 81")).rows[0];
+      if (i < 2) assert.equal(row.status, 'RETRY_WAIT');
+      if (i < 2) assert.equal(row.later, true, 'backoff pushes next_run_at into the future');
+      await pool.query('UPDATE replication_tasks SET next_run_at = now()');
+    }
+    const t = (await tasks()).find((x) => Number(x.chunk_id) === 81)!;
+    assert.equal(t.status, 'FAILED');
+    assert.equal(t.attempts, 3);
+  });
+
+  test('an expired lease is reclaimed by another worker', async () => {
+    seedFile(6, 90, 2);
+    world.status.set('storage-2', 'DOWN');
+    await pool.query(
+      `INSERT INTO replication_tasks (chunk_id, failed_node, status, cause, attempts, claim_token, lease_until)
+       VALUES (91, 'storage-2', 'RUNNING', 'NODE_DOWN', 1, gen_random_uuid(), now() - interval '1 second')`,
+    );
+    assert.equal(await svc.runTasksOnce(), 1);
+    assert.equal((await tasks())[0]!.status, 'SUCCEEDED');
+  });
+});
+
+describe('sweep and integrity', () => {
+  test('safety sweep finds under-replicated chunks without an event, once', async () => {
+    const [id] = seedFile(7, 100, 1);
+    world.chunks.get(id!)!.replicas = ['storage-0']; // a missed event left it at RF 1
+    assert.equal(await svc.sweepOnce(), 1);
+    assert.equal(await svc.sweepOnce(), 0, 'an active task already exists');
+    await svc.runTasksOnce();
+    assert.equal(world.chunks.get(id!)!.replicas.length, 2);
+    assert.equal((await tasks())[0]!.cause, 'SWEEP');
+  });
+
+  test('integrity scan drops a corrupt replica and re-replicates from the good copy', async () => {
+    const [id] = seedFile(8, 110, 1); // storage-0, storage-1
+    world.objects.get('storage-1')!.set(id!, Buffer.from('tampered'));
+    const started = await app.inject({ method: 'POST', url: '/integrity/check', headers: operator, payload: { file_id: 8 } });
+    assert.equal(started.statusCode, 202);
+    await svc.integrityOnce();
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0'], 'bad copy removed from the replica set');
+    await svc.runTasksOnce();
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-2'], 'repaired onto a node other than the corrupt one');
+    const listing = await app.inject({ method: 'GET', url: '/replication/tasks', headers: operator });
+    assert.equal(listing.statusCode, 200);
+    const scan = listing.json().data.scans[0];
+    assert.equal(scan.status, 'DONE');
+    assert.equal(scan.corrupt, 1);
+    assert.equal(scan.repairs_queued, 1);
+    assert.equal(listing.json().data.tasks[0].cause, 'INTEGRITY');
+    const anon = await app.inject({ method: 'GET', url: '/replication/tasks' });
+    assert.equal(anon.statusCode, 403);
+  });
+});
