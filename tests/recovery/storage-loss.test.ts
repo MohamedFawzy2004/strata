@@ -48,9 +48,11 @@ describe('storage-2 loss and recovery', () => {
     timeline.killed_at = new Date(killedAt).toISOString();
     const early = await new Promise<string>((r) => setTimeout(async () => r((await nodeStatus('storage-2')).status), 8000));
     assert.equal(early, 'UP', 'still UP 8 s after the last heartbeat');
-    const down = await waitUntil('storage-2 DOWN', async () => {
+    // GET /nodes reports a stale node as DOWN at once (membership view); the recorded transition (sweep:
+    // failure_epoch + 1, status_changed_at) can follow up to one sweep later. Wait for the recorded one.
+    const down = await waitUntil('storage-2 DOWN transition recorded', async () => {
       const n = await nodeStatus('storage-2');
-      return n.status === 'DOWN' ? n : undefined;
+      return n.status === 'DOWN' && n.failure_epoch > before.failure_epoch ? n : undefined;
     }, 30_000, 250);
     const observed = Date.now();
     // The threshold runs from the LAST HEARTBEAT (up to one 5 s interval before the kill). It is checked on the

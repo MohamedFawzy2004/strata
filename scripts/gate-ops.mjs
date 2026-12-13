@@ -81,22 +81,28 @@ for (const r of baseline) {
 
 console.log(`\n## 2. Stop ${victim}-db (strata-dev compose project only)  ${stamp()}`);
 compose('stop', `${victim}-db`);
-const down = await waitFor(victim, 503, 20_000);
+// Every process of the victim service shares its database (e.g. replication and replication-b under --ha).
+const serviceOf = (name) => name.replace(/-b$/, '');
+const victims = procs.filter((p) => serviceOf(p.name) === victim).map((p) => p.name);
+const downs = [];
+for (const v of victims) downs.push(await waitFor(v, 503, 20_000));
+const down = downs[0];
 const during = await probeAll();
 table(during);
 console.log(`  ${victim} /ready body: ${down.readyBody}`);
-check(down.ready === 503, `${victim} /ready 503 while its database is down`);
-check(during.find((r) => r.name === victim).health === 200, `${victim} /health stays 200 (no restart storm)`);
-for (const r of during.filter((x) => x.name !== victim)) {
+for (const d of downs) check(d.ready === 503, `${d.name} /ready 503 while its database is down`);
+for (const v of victims) check(during.find((r) => r.name === v).health === 200, `${v} /health stays 200 (no restart storm)`);
+for (const r of during.filter((x) => !victims.includes(x.name))) {
   check(r.ready === 200, `${r.name} unaffected: /ready 200 (readiness checks only its own dependencies)`);
 }
 
 console.log(`\n## 3. Restore ${victim}-db  ${stamp()}`);
 compose('start', `${victim}-db`);
-const back = await waitFor(victim, 200, 90_000);
+const backs = [];
+for (const v of victims) backs.push(await waitFor(v, 200, 90_000));
 const after = await probeAll();
 table(after);
-check(back.ready === 200, `${victim} /ready recovers to 200 without a process restart`);
+for (const b of backs) check(b.ready === 200, `${b.name} /ready recovers to 200 without a process restart`);
 check(after.every((r) => r.ready === 200 && r.health === 200), 'all processes healthy and ready after restore');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 check(procs.every((p) => alive(p.pid)), `original PIDs still alive (${procs.map((p) => p.pid).join(',')}): nothing was restarted`);
