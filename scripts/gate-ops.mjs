@@ -102,4 +102,4 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 check(procs.every((p) => alive(p.pid)), `original PIDs still alive (${procs.map((p) => p.pid).join(',')}): nothing was restarted`);
 
 console.log(`\n# result ${failures === 0 ? 'PASS' : `FAIL (${failures})`}  ${stamp()}`);
-process.exit(failures === 0 ? 0 : 1);
+process.exitCode = failures === 0 ? 0 : 1;

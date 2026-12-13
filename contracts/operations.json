@@ -1,0 +1,405 @@
+{
+  "description": "Frozen operation inventory: 24 required business operations (B01-B24), 15 common operations (O01-O15) and one labelled extension (X01). Source: the course brief via the project plan. scripts/routes-check.mjs compares every service OpenAPI document against this list.",
+  "operations": [
+    {
+      "id": "B01",
+      "scope": "Required",
+      "service": "auth",
+      "method": "POST",
+      "path": "/auth/register",
+      "caller": "public",
+      "expected": "name, email, password → 201 user_id, token, refresh_token",
+      "invariant": "Unique normalized email, 409 duplicate. Reject role input."
+    },
+    {
+      "id": "B02",
+      "scope": "Required",
+      "service": "auth",
+      "method": "POST",
+      "path": "/auth/login",
+      "caller": "public",
+      "expected": "email, password → 200 token pair",
+      "invariant": "Generic 401. Bound attempts."
+    },
+    {
+      "id": "B03",
+      "scope": "Required",
+      "service": "auth",
+      "method": "POST",
+      "path": "/auth/refresh",
+      "caller": "refresh token",
+      "expected": "rotate atomically → 200 new pair",
+      "invariant": "Replay and expired token fail. Race yields just one winner."
+    },
+    {
+      "id": "B04",
+      "scope": "Required",
+      "service": "auth",
+      "method": "GET",
+      "path": "/auth/verify",
+      "caller": "bearer",
+      "expected": "200 user_id, role, exp",
+      "invariant": "Expired, incorrect audience or issuer → 401."
+    },
+    {
+      "id": "B05",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "POST",
+      "path": "/files",
+      "caller": "user",
+      "expected": "multipart file → 201 file_id, chunks, replication_factor, status",
+      "invariant": "Return AVAILABLE only after RF. Bound body and retries."
+    },
+    {
+      "id": "B06",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/files",
+      "caller": "owner",
+      "expected": "200 list and next cursor",
+      "invariant": "No other owner or unfinished rows."
+    },
+    {
+      "id": "B07",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/files/{id}",
+      "caller": "owner",
+      "expected": "200 name, size, status, ordered chunk IDs, hashes",
+      "invariant": "Missing or cross-owner → 404."
+    },
+    {
+      "id": "B08",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/files/{id}/download",
+      "caller": "owner",
+      "expected": "200 octets, length, attachment name, hash header",
+      "invariant": "Fallback verified. No good copy → controlled 503 before headers or abort stream."
+    },
+    {
+      "id": "B09",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "DELETE",
+      "path": "/files/{id}",
+      "caller": "owner",
+      "expected": "202 deletion scheduled or 200 complete",
+      "invariant": "Immediate tombstone. Safe repeat. No read during cleanup."
+    },
+    {
+      "id": "B10",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/chunks/{id}/replicas",
+      "caller": "owner or repair",
+      "expected": "200 hash, size, version, node IDs, states",
+      "invariant": "Do not expose private URLs to users. Check parent owner."
+    },
+    {
+      "id": "B11",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "PUT",
+      "path": "/chunks/{id}/replicas",
+      "caller": "repair only",
+      "expected": "expected version and verified replacement set → 200 new version",
+      "invariant": "409 stale version. Same result replay is safe. Reject duplicate node IDs."
+    },
+    {
+      "id": "B12",
+      "scope": "Required",
+      "service": "storage",
+      "method": "PUT",
+      "path": "/objects/{chunk_id}",
+      "caller": "internal",
+      "expected": "octets + expected digest/length → 201 or 200 receipt",
+      "invariant": "Recompute hash. Same ID with conflicting digest → 409."
+    },
+    {
+      "id": "B13",
+      "scope": "Required",
+      "service": "storage",
+      "method": "GET",
+      "path": "/objects/{chunk_id}",
+      "caller": "internal",
+      "expected": "200 octets, size and hash header",
+      "invariant": "404 missing. Verify against independent metadata hash."
+    },
+    {
+      "id": "B14",
+      "scope": "Required",
+      "service": "storage",
+      "method": "DELETE",
+      "path": "/objects/{chunk_id}",
+      "caller": "internal",
+      "expected": "200 JSON, including already absent",
+      "invariant": "Authorize cleanup. Reject malformed IDs."
+    },
+    {
+      "id": "B15",
+      "scope": "Required",
+      "service": "storage",
+      "method": "POST",
+      "path": "/chaos/latency",
+      "caller": "demo admin",
+      "expected": "ms + ttl_s → 200 effective rule",
+      "invariant": "Bounds, expiry, targeted node only."
+    },
+    {
+      "id": "B16",
+      "scope": "Required",
+      "service": "storage",
+      "method": "POST",
+      "path": "/chaos/error-rate",
+      "caller": "demo admin",
+      "expected": "probability in [0,1] + ttl_s → 200 rule",
+      "invariant": "Reject invalid probability. Test deterministic injection."
+    },
+    {
+      "id": "B17",
+      "scope": "Required",
+      "service": "storage",
+      "method": "DELETE",
+      "path": "/chaos",
+      "caller": "demo admin",
+      "expected": "200 disabled rules",
+      "invariant": "Always reachable despite data-plane faults. Repeat is safe."
+    },
+    {
+      "id": "B18",
+      "scope": "Required",
+      "service": "registry",
+      "method": "POST",
+      "path": "/nodes/register",
+      "caller": "storage identity",
+      "expected": "ordinal, base_url, boot_id → 200 epoch",
+      "invariant": "Derive DNS from allowlisted ordinal. Reject identity mismatch."
+    },
+    {
+      "id": "B19",
+      "scope": "Required",
+      "service": "registry",
+      "method": "POST",
+      "path": "/nodes/{id}/heartbeat",
+      "caller": "same node",
+      "expected": "epoch, seq, used_bytes → 200 receipt",
+      "invariant": "Stale boot or repeated sequence cannot advance last_seen."
+    },
+    {
+      "id": "B20",
+      "scope": "Required",
+      "service": "registry",
+      "method": "GET",
+      "path": "/nodes",
+      "caller": "internal or admin",
+      "expected": "200 filtered node list",
+      "invariant": "Exclude expired members. Allow documented status filter for operator."
+    },
+    {
+      "id": "B21",
+      "scope": "Required",
+      "service": "replication",
+      "method": "POST",
+      "path": "/replication/plan",
+      "caller": "metadata",
+      "expected": "chunk_id, size, optional chunk_no → 200 target_nodes",
+      "invariant": "Pick two distinct UP nodes or return 503."
+    },
+    {
+      "id": "B22",
+      "scope": "Required",
+      "service": "replication",
+      "method": "POST",
+      "path": "/replication/node-down",
+      "caller": "registry",
+      "expected": "event_id, node_id, failure_epoch → 202 durable receipt",
+      "invariant": "Duplicate event does not duplicate tasks."
+    },
+    {
+      "id": "B23",
+      "scope": "Required",
+      "service": "replication",
+      "method": "GET",
+      "path": "/replication/tasks",
+      "caller": "admin",
+      "expected": "200 paged state, attempts, timestamps, reason",
+      "invariant": "Filter by status. No credentials or sensitive bodies."
+    },
+    {
+      "id": "B24",
+      "scope": "Required",
+      "service": "replication",
+      "method": "POST",
+      "path": "/integrity/check",
+      "caller": "admin",
+      "expected": "file_id or bounded scope → 202 scan_id",
+      "invariant": "Verify each registered replica. Queue safe repair and report loss."
+    },
+    {
+      "id": "O01",
+      "scope": "Required",
+      "service": "auth",
+      "method": "GET",
+      "path": "/health",
+      "caller": "Internal",
+      "expected": "200 JSON while process live",
+      "invariant": "Temporary DB loss must not restart all processes."
+    },
+    {
+      "id": "O02",
+      "scope": "Required",
+      "service": "auth",
+      "method": "GET",
+      "path": "/ready",
+      "caller": "Internal",
+      "expected": "200 JSON when ready",
+      "invariant": "Expect 503 for a dependency failure. Confirm recovery."
+    },
+    {
+      "id": "O03",
+      "scope": "Required",
+      "service": "auth",
+      "method": "GET",
+      "path": "/metrics",
+      "caller": "Internal",
+      "expected": "Prometheus exposition",
+      "invariant": "Parse real per-pod samples."
+    },
+    {
+      "id": "O04",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/health",
+      "caller": "Internal",
+      "expected": "200 JSON while process live",
+      "invariant": "Temporary DB loss must not restart all processes."
+    },
+    {
+      "id": "O05",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/ready",
+      "caller": "Internal",
+      "expected": "200 JSON when ready",
+      "invariant": "Expect 503 for a dependency failure. Confirm recovery."
+    },
+    {
+      "id": "O06",
+      "scope": "Required",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/metrics",
+      "caller": "Internal",
+      "expected": "Prometheus exposition",
+      "invariant": "Parse real per-pod samples."
+    },
+    {
+      "id": "O07",
+      "scope": "Required",
+      "service": "storage",
+      "method": "GET",
+      "path": "/health",
+      "caller": "Internal",
+      "expected": "200 JSON while process live",
+      "invariant": "Temporary DB loss must not restart all processes."
+    },
+    {
+      "id": "O08",
+      "scope": "Required",
+      "service": "storage",
+      "method": "GET",
+      "path": "/ready",
+      "caller": "Internal",
+      "expected": "200 JSON when ready",
+      "invariant": "Expect 503 for a dependency failure. Confirm recovery."
+    },
+    {
+      "id": "O09",
+      "scope": "Required",
+      "service": "storage",
+      "method": "GET",
+      "path": "/metrics",
+      "caller": "Internal",
+      "expected": "Prometheus exposition",
+      "invariant": "Parse real per-pod samples."
+    },
+    {
+      "id": "O10",
+      "scope": "Required",
+      "service": "registry",
+      "method": "GET",
+      "path": "/health",
+      "caller": "Internal",
+      "expected": "200 JSON while process live",
+      "invariant": "Temporary DB loss must not restart all processes."
+    },
+    {
+      "id": "O11",
+      "scope": "Required",
+      "service": "registry",
+      "method": "GET",
+      "path": "/ready",
+      "caller": "Internal",
+      "expected": "200 JSON when ready",
+      "invariant": "Expect 503 for a dependency failure. Confirm recovery."
+    },
+    {
+      "id": "O12",
+      "scope": "Required",
+      "service": "registry",
+      "method": "GET",
+      "path": "/metrics",
+      "caller": "Internal",
+      "expected": "Prometheus exposition",
+      "invariant": "Parse real per-pod samples."
+    },
+    {
+      "id": "O13",
+      "scope": "Required",
+      "service": "replication",
+      "method": "GET",
+      "path": "/health",
+      "caller": "Internal",
+      "expected": "200 JSON while process live",
+      "invariant": "Temporary DB loss must not restart all processes."
+    },
+    {
+      "id": "O14",
+      "scope": "Required",
+      "service": "replication",
+      "method": "GET",
+      "path": "/ready",
+      "caller": "Internal",
+      "expected": "200 JSON when ready",
+      "invariant": "Expect 503 for a dependency failure. Confirm recovery."
+    },
+    {
+      "id": "O15",
+      "scope": "Required",
+      "service": "replication",
+      "method": "GET",
+      "path": "/metrics",
+      "caller": "Internal",
+      "expected": "Prometheus exposition",
+      "invariant": "Parse real per-pod samples."
+    },
+    {
+      "id": "X01",
+      "scope": "Proposed",
+      "service": "metadata",
+      "method": "GET",
+      "path": "/internal/chunks",
+      "caller": "Replication",
+      "expected": "Paged reverse index and integrity scope",
+      "invariant": "Page while rows change. Enforce internal identity."
+    }
+  ]
+}
