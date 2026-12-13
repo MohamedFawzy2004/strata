@@ -1,0 +1,31 @@
+{
+  "name": "strata",
+  "private": true,
+  "description": "Strata: a five-service distributed chunk storage system (course project).",
+  "type": "module",
+  "engines": {
+    "node": ">=24.15 <25"
+  },
+  "workspaces": [
+    "packages/*",
+    "services/*"
+  ],
+  "scripts": {
+    "typecheck": "node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "lint": "node scripts/lint.mjs",
+    "test": "npm run test --workspaces --if-present",
+    "test:integration": "node --test --test-concurrency=1 \"tests/integration/**/*.test.ts\"",
+    "routes:check": "node scripts/routes-check.mjs",
+    "openapi": "node scripts/export-openapi.mjs",
+    "dev:secrets": "node scripts/dev-secrets.mjs",
+    "dev:db:up": "docker compose --env-file .env -f deploy/compose.yaml up -d --wait",
+    "dev:db:down": "docker compose --env-file .env -f deploy/compose.yaml stop",
+    "dev:up": "node scripts/dev-up.mjs",
+    "doctor": "node scripts/doctor.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
+    "typescript": "6.0.3"
+  }
+}

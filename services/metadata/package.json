@@ -1,0 +1,15 @@
+{
+  "name": "@strata/metadata",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@fastify/multipart": "10.1.10",
+    "@strata/kit": "1.0.0",
+    "pg": "8.23.1"
+  }
+}

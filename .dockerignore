@@ -1,0 +1,13 @@
+**/node_modules
+**/.data
+**/data
+**/*.log
+.git
+.github
+docs
+deploy
+tests
+scripts
+*.md
+.env
+.env.*

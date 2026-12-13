@@ -1,0 +1,41 @@
+# Local integration profile: one private PostgreSQL instance and volume per service
+# (Storage nodes use SQLite on their own directories). Ports bind to loopback only.
+# Start: npm run dev:db:up   (needs strata/.env from: node scripts/dev-secrets.mjs)
+name: strata-dev
+x-pg: &pg
+  image: postgres:17-alpine
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+  deploy:
+    resources:
+      limits: { memory: 192m }
+services:
+  auth-db:
+    <<: *pg
+    environment: { POSTGRES_DB: auth, POSTGRES_USER: auth, POSTGRES_PASSWORD: "${AUTH_DB_PASSWORD:?run scripts/dev-secrets.mjs}" }
+    ports: ["127.0.0.1:55441:5432"]
+    volumes: [auth-db:/var/lib/postgresql/data]
+  metadata-db:
+    <<: *pg
+    environment: { POSTGRES_DB: metadata, POSTGRES_USER: metadata, POSTGRES_PASSWORD: "${METADATA_DB_PASSWORD:?run scripts/dev-secrets.mjs}" }
+    ports: ["127.0.0.1:55442:5432"]
+    volumes: [metadata-db:/var/lib/postgresql/data]
+  registry-db:
+    <<: *pg
+    environment: { POSTGRES_DB: registry, POSTGRES_USER: registry, POSTGRES_PASSWORD: "${REGISTRY_DB_PASSWORD:?run scripts/dev-secrets.mjs}" }
+    ports: ["127.0.0.1:55444:5432"]
+    volumes: [registry-db:/var/lib/postgresql/data]
+  replication-db:
+    <<: *pg
+    environment: { POSTGRES_DB: replication, POSTGRES_USER: replication, POSTGRES_PASSWORD: "${REPLICATION_DB_PASSWORD:?run scripts/dev-secrets.mjs}" }
+    ports: ["127.0.0.1:55445:5432"]
+    volumes: [replication-db:/var/lib/postgresql/data]
+volumes:
+  auth-db:
+  metadata-db:
+  registry-db:
+  replication-db:

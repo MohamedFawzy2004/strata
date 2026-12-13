@@ -1,0 +1,15 @@
+{
+  "name": "@strata/auth",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@strata/kit": "1.0.0",
+    "jose": "6.3.1",
+    "pg": "8.23.1"
+  }
+}
