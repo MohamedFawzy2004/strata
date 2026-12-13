@@ -65,11 +65,20 @@ const services = [
   })),
 ];
 
+// --only <name>[,<name>] starts just those processes (e.g. restart one Storage node after a failure test)
+// and merges them into the existing PID file.
+const onlyIdx = process.argv.indexOf('--only');
+const only = onlyIdx > 0 ? new Set(process.argv[onlyIdx + 1].split(',')) : undefined;
+const selected = only ? services.filter((s) => only.has(s.name)) : services;
+if (only && selected.length !== only.size) {
+  console.error(`--only expects names from: ${services.map((s) => s.name).join(', ')}`);
+  process.exit(1);
+}
 const logs = join(root, 'logs');
 mkdirSync(logs, { recursive: true });
 const pidFile = join(logs, 'dev-pids.json');
 const children = [];
-for (const s of services) {
+for (const s of selected) {
   if (s.env.DATA_DIR) mkdirSync(s.env.DATA_DIR, { recursive: true });
   const out = openSync(join(logs, `${s.name}.log`), 'a');
   // Only PATH/SYSTEMROOT-style basics are inherited; no other service's secrets leak in.
@@ -83,7 +92,10 @@ for (const s of services) {
   child.on('exit', (code, signal) => console.log(`${s.name} exited code=${code} signal=${signal}`));
   console.log(`started ${s.name.padEnd(12)} pid=${child.pid} ${url(s.env.PORT)}`);
 }
-writeFileSync(pidFile, JSON.stringify(children.map(({ name, pid, port }) => ({ name, pid, port })), null, 2));
+const previous = only && existsSync(pidFile) ? JSON.parse(readFileSync(pidFile, 'utf8')).filter((p) => !only.has(p.name)) : [];
+const order = services.map((s) => s.name);
+const merged = [...previous, ...children.map(({ name, pid, port }) => ({ name, pid, port }))].sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
+writeFileSync(pidFile, JSON.stringify(merged, null, 2));
 
 function stopAll() {
   for (const c of children) if (c.proc.exitCode === null) c.proc.kill('SIGTERM');
