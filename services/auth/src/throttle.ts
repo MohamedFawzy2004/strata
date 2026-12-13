@@ -26,9 +26,9 @@ export class LoginThrottle {
     const list = this.recent(key, now);
     if (list.length >= this.limit) return undefined;
     if (!this.attempts.has(key) && this.attempts.size >= this.maxKeys) {
-      // Evict the oldest-inserted key; Map iteration order is insertion order.
-      const oldest = this.attempts.keys().next().value;
-      if (oldest !== undefined) this.attempts.delete(oldest);
+      // Never evict a key that is still inside its window: prune only expired keys, then fail closed.
+      for (const k of [...this.attempts.keys()]) this.recent(k, now);
+      if (this.attempts.size >= this.maxKeys) return undefined;
     }
     list.push(now);
     this.attempts.set(key, list);

@@ -137,8 +137,11 @@ describe('login throttle (security review fix)', () => {
     assert.ok(t.reserve('a', 20_000) !== undefined, 'window expired');
     t.succeed('a');
     assert.equal(t.size(), 0);
-    for (const k of ['k1', 'k2', 'k3', 'k4', 'k5']) t.reserve(k, 30_000);
+    for (const k of ['k1', 'k2', 'k3']) assert.ok(t.reserve(k, 30_000) !== undefined);
+    assert.equal(t.reserve('k4', 30_000), undefined, 'full of active keys: fail closed, never evict a throttled key');
     assert.equal(t.size(), 3);
+    assert.ok(t.reserve('k4', 50_000) !== undefined, 'expired keys are pruned to make room');
+    assert.equal(t.size(), 1);
   });
 });
 
