@@ -422,10 +422,11 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
     if (res.status === 404) {
       const body = (await res.json().catch(() => null)) as { error?: { code?: string; details?: { node_id?: string } } } | null;
       const fromNode = body?.error?.details?.node_id;
-      const own = body?.error?.code === 'OBJECT_NOT_FOUND' && (fromNode === undefined || fromNode === node.id);
+      // Removal evidence must prove who answered: the node's own error code AND its node_id (header too, when sent).
+      const own = body?.error?.code === 'OBJECT_NOT_FOUND' && fromNode === node.id && (answeredBy === null || answeredBy === node.id);
       return own ? 'MISSING' : 'UNKNOWN';
     }
-    if (res.status !== 200 || (answeredBy !== null && answeredBy !== node.id)) {
+    if (res.status !== 200 || answeredBy !== node.id) {
       await res.body?.cancel();
       return 'UNKNOWN'; // 5xx/chaos, or a different node answered: not evidence either way
     }

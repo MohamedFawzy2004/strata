@@ -110,6 +110,9 @@ describe('object IO', async () => {
     const missing = await app.inject({ method: 'GET', url: '/objects/999', headers: asMeta });
     assert.equal(missing.statusCode, 404);
     assert.equal(missing.json().error.code, 'OBJECT_NOT_FOUND');
+    // Identity on every answer, errors included: Replication only trusts evidence that proves its sender.
+    assert.equal(res.headers['x-node-id'], missing.json().error.details.node_id);
+    assert.equal(missing.headers['x-node-id'], missing.json().error.details.node_id);
   });
 
   test('delete is idempotent', async () => {

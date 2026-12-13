@@ -91,6 +91,11 @@ export async function buildApp(cfg: StorageConfig, random: () => number = Math.r
     bodyLimit: MAX_CHUNK + 1024,
   });
   const { app, metrics } = svc;
+  // Identity on every answer, errors included: callers only treat a response as evidence about THIS node's
+  // copy when it proves which node sent it (Replication integrity verdicts, ADR 0011).
+  app.addHook('onRequest', async (_req, reply) => {
+    reply.header('x-node-id', cfg.nodeId);
+  });
   const nodeLabel = { node_id: cfg.nodeId };
   const objectsGauge = metrics.gauge('strata_storage_objects', 'Objects in this node catalog.', ['node_id']);
   const bytesGauge = metrics.gauge('strata_storage_used_bytes', 'Bytes stored on this node.', ['node_id']);

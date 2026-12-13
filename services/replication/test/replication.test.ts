@@ -30,8 +30,11 @@ const world = {
   errorGet: new Set<string>(), // 503 from the node (e.g. chaos error-rate)
   foreign404: new Set<string>(), // 404 that is not the storage node's own OBJECT_NOT_FOUND
   wrongIdentity: new Set<string>(), // another node answers on this address (misrouted DNS/ordinal)
+  anonymous: new Set<string>(), // answers without proving which node it is (no x-node-id / no details.node_id)
   badReads: new Map<string, number>(), // "node:id" -> number of tampered reads before good ones
   puts: [] as string[],
+  commits: 0,
+  putGate: null as null | { started: () => void; release: Promise<void> }, // holds storage PUTs (interrupted repair)
 };
 function resetWorld() {
   for (const id of ['storage-0', 'storage-1', 'storage-2']) {
@@ -46,8 +49,11 @@ function resetWorld() {
   world.errorGet.clear();
   world.foreign404.clear();
   world.wrongIdentity.clear();
+  world.anonymous.clear();
   world.badReads.clear();
   world.puts.length = 0;
+  world.commits = 0;
+  world.putGate = null;
 }
 
 const send = (res: ServerResponse, status: number, data: unknown) =>
@@ -98,6 +104,7 @@ const fake = createServer((req: IncomingMessage, res) => {
       if (b.expected_version !== c.version) return send(res, 409, { code: 'STALE_VERSION', message: 'stale' });
       c.replicas = [...b.replicas].sort();
       c.version++;
+      world.commits++;
       return send(res, 200, view(id, c));
     }
     if ((m = /^\/s\/(storage-\d)\/objects\/(\d+)$/.exec(url.pathname))) {
@@ -109,16 +116,27 @@ const fake = createServer((req: IncomingMessage, res) => {
         if (world.errorGet.has(node)) return send(res, 503, { code: 'CHAOS_INJECTED', message: 'injected' });
         if (world.foreign404.has(node)) return send(res, 404, { code: 'ROUTE_NOT_FOUND', message: 'not a storage node' });
         if (world.wrongIdentity.has(node)) return send(res, 404, { code: 'OBJECT_NOT_FOUND', message: 'missing', details: { node_id: 'storage-9' } });
+        // Like the real storage node: identity on every answer (x-node-id header, details.node_id on 404).
+        const who = world.anonymous.has(node) ? {} : { 'x-node-id': node };
         const left = world.badReads.get(`${node}:${id}`) ?? 0;
         if (left > 0 && store.has(id)) {
           world.badReads.set(`${node}:${id}`, left - 1);
-          return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from(store.get(id)!).fill(0x41, 0, 4));
+          return res.writeHead(200, { 'content-type': 'application/octet-stream', ...who }).end(Buffer.from(store.get(id)!).fill(0x41, 0, 4));
         }
         const b = store.get(id);
-        if (!b) return send(res, 404, { code: 'OBJECT_NOT_FOUND', message: 'missing' });
-        return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(b);
+        if (!b) return send(res, 404, { code: 'OBJECT_NOT_FOUND', message: 'missing', ...(world.anonymous.has(node) ? {} : { details: { node_id: node } }) });
+        return res.writeHead(200, { 'content-type': 'application/octet-stream', ...who }).end(b);
       }
       world.puts.push(`${node}:${id}`);
+      if (world.putGate) {
+        const g = world.putGate;
+        world.putGate = null;
+        g.started();
+        return void g.release.then(() => {
+          store.set(id, body);
+          send(res, 201, { chunk_id: id });
+        });
+      }
       if (world.failPuts.has(node)) return send(res, 500, { code: 'DISK_ERROR', message: 'injected' });
       if (sha(body) !== req.headers['x-chunk-sha256']) return send(res, 400, { code: 'DIGEST_MISMATCH', message: 'bad' });
       store.set(id, body);
@@ -408,6 +426,19 @@ describe('sweep and integrity', () => {
     assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
   });
 
+  test('integrity: answers that do not prove the node identity are UNKNOWN (healthy needs x-node-id, missing needs node_id)', async () => {
+    const [id] = seedFile(17, 200, 1); // storage-0, storage-1
+    world.anonymous.add('storage-1');
+    let scan = await scanFile(17);
+    assert.equal(scan.healthy, 1, 'only storage-0 proved itself');
+    assert.equal(scan.unknown, 1);
+    world.objects.get('storage-1')!.delete(id!);
+    scan = await scanFile(17);
+    assert.equal(scan.missing, 0, 'an anonymous OBJECT_NOT_FOUND is not evidence for removal');
+    assert.equal(scan.unknown, 1);
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
+  });
+
   test('integrity: corruption is confirmed only by a second mismatching read', async () => {
     const [id] = seedFile(13, 160, 1);
     world.badReads.set(`storage-1:${id}`, 1); // one bad transfer, then good bytes
@@ -435,5 +466,81 @@ describe('sweep and integrity', () => {
     const scan = (await pool.query('SELECT checked, healthy FROM integrity_scans WHERE id = $1', [scanId])).rows[0];
     assert.equal(scan.checked, 6, 'each replica counted exactly once');
     assert.equal(scan.healthy, 6);
+  });
+});
+
+// Two Replication pods share one database (the K8s Deployment runs 2 replicas). Instance B is a second
+// buildApp with its own pool, so the coordination under test is the database's, not in-process sharing.
+describe('two Replication instances on one database', () => {
+  const poolB = new pg.Pool({ connectionString: db.url, max: 5 });
+  let b: Awaited<ReturnType<typeof buildApp>>;
+  before(async () => {
+    const stateB = new PgState(poolB, MIGRATIONS, 7105);
+    b = await buildApp(cfg, poolB, stateB);
+    await stateB.migrateWithRetry(silentLog); // already applied by pod A: this pod only verifies and opens its gate
+  });
+  after(async () => {
+    await b.app.close();
+    await poolB.end();
+  });
+  const nodeDownOn = (inst: typeof b, event_id: string) =>
+    inst.app.inject({ method: 'POST', url: '/replication/node-down', headers: registryCaller, payload: { event_id, node_id: 'storage-2', failure_epoch: 1 } });
+
+  test('the same NodeDown delivered to both pods, scanned and run concurrently: exactly 4 repairs, one each', async () => {
+    seedFile(20, 300, 6); // fixture shape: chunk_no 1,2,4,5 hold a copy on storage-2
+    world.status.set('storage-2', 'DOWN');
+    const event = randomUUID();
+    const acks = await Promise.all([nodeDown('storage-2', event), nodeDownOn(b, event), nodeDownOn(b, event)]);
+    assert.ok(acks.every((r) => r.statusCode === 202), JSON.stringify(acks.map((r) => [r.statusCode, r.body.slice(0, 160)])));
+    assert.equal((await pool.query('SELECT count(*)::int AS n FROM node_down_inbox')).rows[0].n, 1, 'one durable receipt');
+    await Promise.all([svc.scanInboxOnce(), b.scanInboxOnce(), svc.scanInboxOnce()]);
+    assert.equal((await tasks()).length, 4, 'one task per affected chunk, whichever pod scanned');
+    await Promise.all([svc.runTasksOnce(), b.runTasksOnce()]);
+    const all = await tasks();
+    assert.ok(all.every((t) => t.status === 'SUCCEEDED'), JSON.stringify(all.map((t) => t.status)));
+    assert.equal(world.puts.length, 4, 'each repair wrote its target exactly once');
+    assert.equal(world.commits, 4, 'each chunk committed exactly once');
+    for (const id of [301, 302, 304, 305]) assert.deepEqual(world.chunks.get(id)!.replicas, ['storage-0', 'storage-1']);
+  });
+
+  test('a pod that loses its lease mid-repair cannot double-commit (claim-token fence + version CAS); the other pod finishes once', async () => {
+    const [id] = seedFile(21, 320, 2).slice(1); // chunk_no 1 -> storage-1, storage-2
+    world.status.set('storage-2', 'DOWN');
+    await nodeDown('storage-2');
+    await svc.scanInboxOnce();
+    let started!: () => void;
+    let release!: () => void;
+    const inFlight = new Promise<void>((r) => (started = r));
+    world.putGate = { started, release: new Promise<void>((r) => (release = r)) };
+    const slow = svc.runTasksOnce(); // pod A writes the target, then stalls (GC pause, partition...)
+    await inFlight;
+    await pool.query("UPDATE replication_tasks SET lease_until = now() - interval '1 second' WHERE chunk_id = $1", [id]);
+    assert.equal(await b.runTasksOnce(), 1, 'pod B reclaims the expired lease');
+    assert.equal(world.commits, 1);
+    release();
+    await slow;
+    assert.equal(world.commits, 1, 'the stale pod is fenced by its claim token and never commits');
+    const t = (await tasks()).find((x) => Number(x.chunk_id) === id)!;
+    assert.equal(t.status, 'SUCCEEDED');
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
+  });
+
+  test('a returning node (new failure epoch) is a new event; a replayed old event is still a duplicate', async () => {
+    seedFile(22, 340, 2);
+    world.status.set('storage-2', 'DOWN');
+    const first = randomUUID();
+    await nodeDown('storage-2', first, 1);
+    await Promise.all([svc.scanInboxOnce(), b.scanInboxOnce()]);
+    await Promise.all([svc.runTasksOnce(), b.runTasksOnce()]);
+    // storage-2 returns and fails again: Registry emits a new event for failure epoch 2.
+    const replay = await nodeDownOn(b, first);
+    assert.equal(replay.json().data.duplicate, true);
+    const second = await nodeDown('storage-2', randomUUID(), 2);
+    assert.equal(second.json().data.duplicate, false);
+    await Promise.all([svc.scanInboxOnce(), b.scanInboxOnce()]);
+    await Promise.all([svc.runTasksOnce(), b.runTasksOnce()]);
+    const done = (await tasks()).filter((t) => t.status === 'SUCCEEDED');
+    assert.equal(world.puts.length, 1, 'the second event finds the chunk already repaired and writes nothing');
+    assert.ok(done.length >= 1);
   });
 });
