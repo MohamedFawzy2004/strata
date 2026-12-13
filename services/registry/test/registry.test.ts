@@ -16,6 +16,7 @@ const OPERATOR = 'operator-token-0123456789';
 // Fake Replication receiver: fails the first N deliveries, then accepts.
 const received: Array<Record<string, unknown>> = [];
 let failNext = 0;
+let receiverDelayMs = 0; // keeps a delivery in flight so a second dispatcher runs meanwhile
 const receiver = createServer((req: IncomingMessage, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -27,6 +28,10 @@ const receiver = createServer((req: IncomingMessage, res) => {
       return;
     }
     received.push(JSON.parse(body));
+    if (receiverDelayMs > 0) {
+      setTimeout(() => res.writeHead(202, { 'content-type': 'application/json' }).end('{"success":true,"data":{},"meta":{}}'), receiverDelayMs);
+      return;
+    }
     res.writeHead(202, { 'content-type': 'application/json' }).end('{"success":true,"data":{},"meta":{}}');
   });
 });
@@ -175,5 +180,43 @@ describe('startup gate (found in the M1 five-process run)', () => {
     assert.equal((await cold.app.inject({ method: 'GET', url: '/health' })).statusCode, 200);
     assert.equal((await cold.app.inject({ method: 'GET', url: '/ready' })).statusCode, 503);
     await cold.app.close();
+  });
+});
+
+// Two Registry pods on one database (the K8s Deployment runs 2 replicas).
+describe('two Registry instances on one database', () => {
+  const poolB = new pg.Pool({ connectionString: db.url, max: 5 });
+  let regB: Awaited<ReturnType<typeof buildApp>>;
+  before(async () => {
+    const stateB = new PgState(poolB, MIGRATIONS, 7104);
+    regB = await buildApp(cfg, poolB, stateB);
+    await stateB.migrateWithRetry(silentLog);
+  });
+  after(async () => {
+    await regB.app.close();
+    await poolB.end();
+  });
+
+  test('heartbeats are fenced the same on either pod; both detect one DOWN and deliver it exactly once', async () => {
+    const { epoch, bootId } = await register('storage-0'); // registered through pod A
+    const viaB = await regB.app.inject({ method: 'POST', url: '/nodes/storage-0/heartbeat', headers: asStorage, payload: { epoch, seq: 1, boot_id: bootId } });
+    assert.equal(viaB.statusCode, 200, 'pod B accepts the current boot');
+    const replayViaA = await beat('storage-0', { epoch, seq: 1, boot_id: bootId });
+    assert.equal(replayViaA.statusCode, 409, 'a sequence replayed on the other pod cannot advance last_seen');
+
+    await pool.query(`UPDATE node_events_outbox SET status = 'DELIVERED'`); // isolate this test's event
+    const before = received.length;
+    await ageNode('storage-0', 30);
+    const swept = await Promise.all([reg.sweepOnce(), regB.sweepOnce(), regB.sweepOnce(), reg.sweepOnce()]);
+    assert.equal(swept.flat().filter((d) => d.id === 'storage-0').length, 1, 'one transition across both pods');
+    receiverDelayMs = 300;
+    try {
+      const sent = await Promise.all([reg.dispatchOnce(), regB.dispatchOnce(), regB.dispatchOnce(), reg.dispatchOnce()]);
+      assert.equal(sent.reduce((a, b) => a + b, 0), 1, 'the outbox lease gives the event to one dispatcher');
+    } finally {
+      receiverDelayMs = 0;
+    }
+    assert.equal(received.length - before, 1, 'Replication received the NodeDown once');
+    assert.deepEqual(await Promise.all([reg.dispatchOnce(), regB.dispatchOnce()]), [0, 0], 'nothing left to resend');
   });
 });
