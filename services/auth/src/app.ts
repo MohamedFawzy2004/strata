@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { AppError, createService, errors, int, ok, PgState, secret, str, successSchema, errorSchema, withTx, type Service } from '@strata/kit';
+import { LoginThrottle } from './throttle.ts';
 import { Gate, hashPassword, newRefreshToken, sha256hex, signAccess, verifyAccess, verifyPassword, type TokenConfig } from './crypto.ts';
 
 export const MIGRATIONS = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -66,7 +67,7 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
   });
   const { app, metrics } = svc;
   const gate = new Gate(cfg.maxConcurrentHashes);
-  const failures = new Map<string, number[]>();
+  const throttle = new LoginThrottle(cfg.loginWindowSeconds, cfg.loginMaxFailures);
   const authEvents = metrics.counter('strata_auth_events_total', 'Auth outcomes.', ['event']);
   // A dummy hash keeps the timing of unknown-email logins close to wrong-password logins.
   const dummyHash = await hashPassword(randomUUID(), cfg.argon);
@@ -82,12 +83,6 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
     return { user_id: Number(userId), token: access.token, refresh_token: refresh, token_type: 'Bearer', expires_in: cfg.tokens.accessTtlSeconds };
   }
 
-  function tooManyFailures(email: string): boolean {
-    const now = Date.now();
-    const recent = (failures.get(email) ?? []).filter((t) => now - t < cfg.loginWindowSeconds * 1000);
-    failures.set(email, recent);
-    return recent.length >= cfg.loginMaxFailures;
-  }
 
   app.post(
     '/auth/register',
@@ -154,7 +149,8 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
     async (req, reply) => {
       const body = req.body as { email: string; password: string };
       const email = body.email.trim().toLowerCase();
-      if (tooManyFailures(email)) {
+      // Reserve the attempt before the slow hash so concurrent guesses cannot all pass the check.
+      if (throttle.reserve(email) === undefined) {
         authEvents.inc({ event: 'login_throttled' });
         return reply.status(429).send({
           success: false,
@@ -169,11 +165,10 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
       const user = res.rows[0];
       const valid = await gate.run(() => verifyPassword(body.password, user?.password_hash ?? dummyHash));
       if (!user || !valid) {
-        failures.get(email)?.push(Date.now()) ?? failures.set(email, [Date.now()]);
         authEvents.inc({ event: 'login_failed' });
         throw errors.unauthorized('Invalid email or password.');
       }
-      failures.delete(email);
+      throttle.succeed(email);
       authEvents.inc({ event: 'login' });
       return ok('auth', req.id, await issue(pool, user.id, user.role, randomUUID()));
     },

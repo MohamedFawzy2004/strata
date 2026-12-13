@@ -6,6 +6,7 @@ import { PgState } from '@strata/kit';
 import { freshDatabase, metricValue, silentLog } from '../../../tests/support/env.ts';
 import { buildApp, loadConfig, MIGRATIONS } from '../src/app.ts';
 import { SignJWT } from 'jose';
+import { LoginThrottle } from '../src/throttle.ts';
 
 const db = await freshDatabase('auth', 'unit');
 const cfg = loadConfig({
@@ -114,6 +115,30 @@ describe('register and login', () => {
     const res = await app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'bo@mail.com', password: 'Strong123' } });
     assert.equal(res.statusCode, 429);
     assert.equal(res.json().error.code, 'TOO_MANY_ATTEMPTS');
+  });
+});
+
+describe('login throttle (security review fix)', () => {
+  test('parallel wrong guesses cannot exceed the limit before the hash completes', async () => {
+    await register({ name: 'Par', email: 'par@mail.com', password: 'Strong123' });
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'par@mail.com', password: 'Wrong1234' } })),
+    );
+    assert.equal(results.filter((r) => r.statusCode === 401).length, 3, 'only LOGIN_MAX_FAILURES guesses are evaluated');
+    assert.equal(results.filter((r) => r.statusCode === 429).length, 7);
+  });
+
+  test('keys expire, success clears history and the map is size-capped', () => {
+    const t = new LoginThrottle(10, 2, 3);
+    assert.ok(t.reserve('a', 0) !== undefined);
+    assert.ok(t.reserve('a', 1) !== undefined);
+    assert.equal(t.reserve('a', 2), undefined);
+    assert.ok(t.reserve('a', 20_000) !== undefined, 'window expired');
+    t.succeed('a');
+    assert.equal(t.size(), 0);
+    for (const k of ['k1', 'k2', 'k3', 'k4', 'k5']) t.reserve(k, 30_000);
+    assert.equal(t.size(), 3);
   });
 });
 
