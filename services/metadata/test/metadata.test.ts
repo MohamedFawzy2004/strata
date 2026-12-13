@@ -26,6 +26,7 @@ const world = {
   integrityRequests: [] as unknown[],
   // Deterministic interleaving: while set, storage DELETEs announce themselves and wait for the gate.
   deleteGate: null as null | { started: () => void; release: Promise<void> },
+  resetDeletes: new Set<string>(), // node resets the connection on DELETE: outcome unknown to the caller
 };
 function resetWorld() {
   for (const id of NODES) {
@@ -36,6 +37,7 @@ function resetWorld() {
   world.failPut.clear();
   world.integrityRequests.length = 0;
   world.deleteGate = null;
+  world.resetDeletes.clear();
 }
 const send = (res: ServerResponse, status: number, data: unknown) =>
   res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(
@@ -83,6 +85,10 @@ const fake = createServer((req: IncomingMessage, res) => {
           store.delete(id);
           send(res, 200, { chunk_id: String(id), deleted: true });
         };
+        if (world.resetDeletes.has(node)) {
+          store.delete(id); // the delete DID happen; only the response is lost
+          return void res.destroy();
+        }
         const gate = world.deleteGate;
         if (!gate) return finish();
         gate.started();
@@ -409,6 +415,25 @@ describe('replica updates and X01 reverse lookup (Replication only)', () => {
     await pool.query("UPDATE cleanup_queue SET status = 'PENDING', next_run_at = now() WHERE chunk_id = $1", [chunk.chunk_id]);
     await svc.cleanupOnce();
     assert.equal(world.objects.get(dropped)!.has(chunk.chunk_id), true, 'a referenced copy is never deleted');
+  });
+
+  test('race: a delete with an unknown outcome (connection reset) keeps fencing and makes older reads stale', async () => {
+    const { chunk, put, view, dropped, survivor, other } = await replacedCopy();
+    const v2 = (await view()).version;
+    world.resetDeletes.add(dropped);
+    assert.equal(await svc.cleanupOnce(), 0, 'not counted as done');
+    const job = (await pool.query("SELECT status FROM cleanup_queue WHERE chunk_id = $1 AND node_id = $2", [chunk.chunk_id, dropped])).rows[0];
+    assert.equal(job.status, 'CLAIMED', 'the claim is kept until its lease expires; the delete may still land');
+    world.objects.get(dropped)!.set(chunk.chunk_id, world.objects.get(survivor)!.get(chunk.chunk_id)!);
+    const stale = await put({ expected_version: v2, replicas: [survivor, other, dropped].sort() });
+    assert.equal(stale.json().error.code, 'STALE_VERSION', 'an uncertain delete invalidates earlier reads of the set');
+    const fresh = await put({ expected_version: (await view()).version, replicas: [survivor, other, dropped].sort() });
+    assert.equal(fresh.statusCode, 409);
+    assert.equal(fresh.json().error.code, 'CLEANUP_IN_PROGRESS', 'and the kept claim still fences a fresh re-add');
+    // Lease expiry: any worker re-claims and repeats the idempotent delete.
+    world.resetDeletes.clear();
+    await pool.query("UPDATE cleanup_queue SET claim_until = now() - interval '1 second' WHERE chunk_id = $1 AND status = 'CLAIMED'", [chunk.chunk_id]);
+    assert.equal(await svc.cleanupOnce(), 1);
   });
 
   test('race: a commit that wins first makes the queued cleanup a no-op', async () => {

@@ -726,29 +726,37 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
         done++;
         continue;
       }
-      try {
-        const node = nodes.get(j.node_id);
-        if (!node || node.status !== 'UP') throw new Error('node not UP');
-        await deleteChunk(peers, node, Number(j.chunk_id));
-        const finished = await withTx(pool, async (c) => {
-          await c.query('SELECT 1 FROM chunks WHERE id = $1 FOR UPDATE', [j.chunk_id]);
-          const res = await c.query(
-            `UPDATE cleanup_queue SET status = 'DONE', finished_at = now(), last_error = NULL, claim_token = NULL, claim_until = NULL
-              WHERE id = $1 AND status = 'CLAIMED' AND claim_token = $2`, [j.id, claim.token],
-          );
-          if (res.rowCount) await c.query('UPDATE chunks SET version = version + 1 WHERE id = $1', [j.chunk_id]);
-          return res.rowCount === 1;
-        });
-        if (finished) done++;
-      } catch (err) {
-        const backoff = Math.min(300, 2 ** Math.min(claim.attempts, 8));
+      const node = nodes.get(j.node_id);
+      if (!node || node.status !== 'UP') {
+        // Nothing was sent: release the claim and retry later.
         await pool.query(
-          `UPDATE cleanup_queue SET status = 'PENDING', claim_token = NULL, claim_until = NULL, last_error = $3,
-                  next_run_at = now() + make_interval(secs => $4)
+          `UPDATE cleanup_queue SET status = 'PENDING', claim_token = NULL, claim_until = NULL, last_error = 'node not UP',
+                  next_run_at = now() + make_interval(secs => $3)
             WHERE id = $1 AND status = 'CLAIMED' AND claim_token = $2`,
-          [j.id, claim.token, (err as Error).message.slice(0, 200), backoff],
+          [j.id, claim.token, Math.min(300, 2 ** Math.min(claim.attempts, 8))],
         );
+        continue;
       }
+      let failure: string | null = null;
+      try {
+        await deleteChunk(peers, node, Number(j.chunk_id));
+      } catch (err) {
+        failure = (err as Error).message.slice(0, 200);
+      }
+      // Sent, success or not: the copy may be gone (a timeout or reset says nothing about the outcome), so
+      // earlier reads of the replica set are invalidated either way. On failure the claim is KEPT: it keeps
+      // fencing re-adds until the lease expires, then any worker re-claims and repeats the idempotent delete.
+      const finished = await withTx(pool, async (c) => {
+        await c.query('SELECT 1 FROM chunks WHERE id = $1 FOR UPDATE', [j.chunk_id]);
+        const res = failure === null
+          ? await c.query(
+              `UPDATE cleanup_queue SET status = 'DONE', finished_at = now(), last_error = NULL, claim_token = NULL, claim_until = NULL
+                WHERE id = $1 AND status = 'CLAIMED' AND claim_token = $2`, [j.id, claim.token])
+          : await c.query(`UPDATE cleanup_queue SET last_error = $3 WHERE id = $1 AND status = 'CLAIMED' AND claim_token = $2`, [j.id, claim.token, failure]);
+        if (res.rowCount) await c.query('UPDATE chunks SET version = version + 1 WHERE id = $1', [j.chunk_id]);
+        return failure === null && res.rowCount === 1;
+      });
+      if (finished) done++;
     }
     return done;
   }
