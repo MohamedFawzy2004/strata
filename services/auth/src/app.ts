@@ -67,7 +67,7 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
   });
   const { app, metrics } = svc;
   const gate = new Gate(cfg.maxConcurrentHashes);
-  const throttle = new LoginThrottle(cfg.loginWindowSeconds, cfg.loginMaxFailures);
+  const throttle = new LoginThrottle(pool, cfg.loginWindowSeconds, cfg.loginMaxFailures);
   const authEvents = metrics.counter('strata_auth_events_total', 'Auth outcomes.', ['event']);
   // A dummy hash keeps the timing of unknown-email logins close to wrong-password logins.
   const dummyHash = await hashPassword(randomUUID(), cfg.argon);
@@ -150,7 +150,7 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
       const body = req.body as { email: string; password: string };
       const email = body.email.trim().toLowerCase();
       // Reserve the attempt before the slow hash so concurrent guesses cannot all pass the check.
-      if (throttle.reserve(email) === undefined) {
+      if (!(await throttle.reserve(email))) {
         authEvents.inc({ event: 'login_throttled' });
         return reply.status(429).send({
           success: false,
@@ -168,7 +168,7 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
         authEvents.inc({ event: 'login_failed' });
         throw errors.unauthorized('Invalid email or password.');
       }
-      throttle.succeed(email);
+      await throttle.succeed(email);
       authEvents.inc({ event: 'login' });
       return ok('auth', req.id, await issue(pool, user.id, user.role, randomUUID()));
     },
@@ -247,12 +247,14 @@ export async function buildApp(cfg: AuthConfig, pool: pg.Pool, state: PgState): 
     },
   );
 
-  // Retention: purge refresh tokens a day after they expire.
+  // Retention: purge refresh tokens a day after they expire, and finished throttle windows.
   const purge = setInterval(() => {
+    if (!state.migrated) return;
     pool.query("DELETE FROM refresh_tokens WHERE expires_at < now() - interval '1 day'").catch((err) =>
       app.log.warn({ err: (err as Error).message }, 'refresh token purge failed'),
     );
-  }, 3_600_000);
+    throttle.purge().catch((err) => app.log.warn({ err: (err as Error).message }, 'throttle purge failed'));
+  }, 600_000);
   purge.unref();
   app.addHook('onClose', async () => clearInterval(purge));
   return svc;

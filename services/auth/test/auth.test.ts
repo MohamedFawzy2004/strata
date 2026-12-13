@@ -129,28 +129,35 @@ describe('login throttle (security review fix)', () => {
     assert.equal(results.filter((r) => r.statusCode === 429).length, 7);
   });
 
-  test('keys expire, success clears history and the map is size-capped', () => {
-    const t = new LoginThrottle(10, 2, 3);
-    assert.ok(t.reserve('a', 0) !== undefined);
-    assert.ok(t.reserve('a', 1) !== undefined);
-    assert.equal(t.reserve('a', 2), undefined);
-    assert.ok(t.reserve('a', 20_000) !== undefined, 'window expired');
-    t.succeed('a');
-    assert.equal(t.size(), 0);
-    // k1 is throttled (2 failures = limit); k2, k3 are not.
-    t.reserve('k1', 30_000);
-    t.reserve('k1', 30_001);
-    t.reserve('k2', 30_002);
-    t.reserve('k3', 30_003);
-    assert.ok(t.reserve('k4', 30_004) !== undefined, 'a new key evicts the oldest non-throttled key');
-    assert.equal(t.size(), 3);
-    assert.equal(t.reserve('k1', 30_005), undefined, 'the throttled key survived eviction');
-    // When every tracked key is throttled, new keys are refused rather than evicting a throttled one.
-    const full = new LoginThrottle(10, 1, 2);
-    full.reserve('x', 0);
-    full.reserve('y', 0);
-    assert.equal(full.reserve('z', 1), undefined);
-    assert.ok(full.reserve('z', 20_000) !== undefined, 'expired keys free space');
+  test('spraying other emails cannot reset a victim counter (no eviction)', async () => {
+    await register({ name: 'Vic', email: 'vic@mail.com', password: 'Strong123' });
+    for (let i = 0; i < 2; i++) {
+      await app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'vic@mail.com', password: 'Wrong1234' } });
+    }
+    await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        app.inject({ method: 'POST', url: '/auth/login', payload: { email: `spray${i}@mail.com`, password: 'Wrong1234' } })),
+    );
+    const third = await app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'vic@mail.com', password: 'Wrong1234' } });
+    assert.equal(third.statusCode, 401, 'third failure is still evaluated');
+    const fourth = await app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'vic@mail.com', password: 'Strong123' } });
+    assert.equal(fourth.statusCode, 429, 'counter survived the spray: even the right password is throttled');
+  });
+
+  test('state is shared across pods, keys are hashed, success clears, windows expire', async () => {
+    const a = new LoginThrottle(pool, 900, 2);
+    const b = new LoginThrottle(pool, 900, 2); // a second Auth pod against the same database
+    assert.equal(await a.reserve('pod@mail.com'), true);
+    assert.equal(await b.reserve('pod@mail.com'), true);
+    assert.equal(await a.reserve('pod@mail.com'), false, 'limit is global, not per pod');
+    const rows = await pool.query('SELECT key_hash FROM login_attempts');
+    assert.ok(rows.rows.every((r) => /^[0-9a-f]{64}$/.test(r.key_hash)), 'no plain-text emails stored');
+    await b.succeed('pod@mail.com');
+    assert.equal(await a.reserve('pod@mail.com'), true, 'success cleared the counter');
+    await pool.query("UPDATE login_attempts SET window_start = now() - interval '901 seconds'");
+    assert.equal(await a.reserve('pod@mail.com'), true, 'expired window restarts at 1');
+    await pool.query("UPDATE login_attempts SET window_start = now() - interval '901 seconds'");
+    assert.ok((await a.purge()) >= 1, 'expired rows are purged');
   });
 });
 
