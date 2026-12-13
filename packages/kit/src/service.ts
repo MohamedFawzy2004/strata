@@ -2,7 +2,7 @@
 // envelopes, /health, /ready, /metrics, OpenAPI and graceful shutdown.
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import Fastify, { LogController, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import swagger from '@fastify/swagger';
 import { AppError, errors, errorSchema, fail, ok, successSchema } from './envelope.ts';
 import { createMetrics, type Metrics } from './metrics.ts';
@@ -73,8 +73,8 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
   const pod = process.env.HOSTNAME ?? 'local';
   const app = Fastify({
     bodyLimit: opts.bodyLimit ?? 1_048_576,
-    disableRequestLogging: true,
-    requestIdLogLabel: 'request_id',
+    // Our own onResponse hook writes one structured line per request; Fastify's per-request lines are off.
+    logController: new LogController({ disableRequestLogging: true, requestIdLogLabel: 'request_id' }),
     genReqId: (req) => {
       const raw = req.headers['x-request-id'];
       const candidate = Array.isArray(raw) ? raw[0] : raw;
