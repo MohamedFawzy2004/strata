@@ -24,6 +24,8 @@ const world = {
   corrupt: new Set<string>(), // "node:chunk" returns tampered bytes
   failPut: new Set<string>(),
   integrityRequests: [] as unknown[],
+  // Deterministic interleaving: while set, storage DELETEs announce themselves and wait for the gate.
+  deleteGate: null as null | { started: () => void; release: Promise<void> },
 };
 function resetWorld() {
   for (const id of NODES) {
@@ -33,6 +35,7 @@ function resetWorld() {
   world.corrupt.clear();
   world.failPut.clear();
   world.integrityRequests.length = 0;
+  world.deleteGate = null;
 }
 const send = (res: ServerResponse, status: number, data: unknown) =>
   res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(
@@ -76,8 +79,14 @@ const fake = createServer((req: IncomingMessage, res) => {
         return send(res, 201, { chunk_id: String(id), node_id: node, size: body.length, hash: sha(body), created: true });
       }
       if (req.method === 'DELETE') {
-        store.delete(id);
-        return send(res, 200, { chunk_id: String(id), deleted: true });
+        const finish = () => {
+          store.delete(id);
+          send(res, 200, { chunk_id: String(id), deleted: true });
+        };
+        const gate = world.deleteGate;
+        if (!gate) return finish();
+        gate.started();
+        return void gate.release.then(finish);
       }
       const b = store.get(id);
       if (!b) return send(res, 404, { code: 'OBJECT_NOT_FOUND', message: 'missing' });
@@ -338,6 +347,81 @@ describe('replica updates and X01 reverse lookup (Replication only)', () => {
     const late = await put({ expected_version: 2, replicas: ['storage-0', 'storage-1'] });
     assert.equal(late.statusCode, 409);
     assert.equal(late.json().error.code, 'FILE_NOT_AVAILABLE');
+  });
+
+  // Race (M4): a copy removed from the set is queued for physical cleanup. A repair that re-adds the
+  // same node writes the bytes again and commits. The cleanup must never delete a copy that the
+  // catalog references, whichever side wins, and no transaction may span the REST delete.
+  async function replacedCopy() {
+    const id = (await upload(randomBytes(700))).json().data.file_id;
+    const chunk = (await app.inject({ method: 'GET', url: `/files/${id}`, headers: as() })).json().data.chunk_list[0];
+    const url = `/chunks/${chunk.chunk_id}/replicas`;
+    const put = (payload: object) => app.inject({ method: 'PUT', url, headers: replCaller, payload });
+    const view = async () => (await app.inject({ method: 'GET', url, headers: replCaller })).json().data;
+    const v1 = await view();
+    const keep = v1.replicas.map((r: { node_id: string }) => r.node_id).sort();
+    const dropped = keep[1] as string;
+    const other = NODES.find((n) => !keep.includes(n))!;
+    assert.equal((await put({ expected_version: 1, replicas: [keep[0], other] })).statusCode, 200);
+    // Copy the bytes to the newly added node, as a repair would have done before committing.
+    world.objects.get(other)!.set(chunk.chunk_id, world.objects.get(keep[0])!.get(chunk.chunk_id)!);
+    // Only this chunk's job is due, so cleanupOnce works on exactly the job under test.
+    await pool.query("UPDATE cleanup_queue SET next_run_at = now() + interval '1 hour' WHERE status = 'PENDING' AND chunk_id <> $1", [chunk.chunk_id]);
+    return { chunk, put, view, dropped, survivor: keep[0] as string, other };
+  }
+  const gateDeletes = () => {
+    let started!: () => void;
+    let release!: () => void;
+    const startedP = new Promise<void>((r) => (started = r));
+    world.deleteGate = { started, release: new Promise<void>((r) => (release = r)) };
+    return { startedP, release };
+  };
+
+  test('race: a delete in flight fences a commit that re-adds that node (409 CLEANUP_IN_PROGRESS)', async () => {
+    const { chunk, put, view, dropped, survivor, other } = await replacedCopy();
+    const v2 = (await view()).version;
+    const gate = gateDeletes();
+    const cleaning = svc.cleanupOnce();
+    await gate.startedP; // the cleanup has decided the copy is unreferenced and its DELETE is on the wire
+    // The repair rewrote the dropped node and now commits it back into the set.
+    world.objects.get(dropped)!.set(chunk.chunk_id, world.objects.get(survivor)!.get(chunk.chunk_id)!);
+    const commit = await put({ expected_version: v2, replicas: [survivor, other, dropped].sort() });
+    assert.equal(commit.statusCode, 409, 'a commit racing an in-flight delete of the same copy must not succeed');
+    assert.equal(commit.json().error.code, 'CLEANUP_IN_PROGRESS');
+    gate.release();
+    assert.equal(await cleaning, 1);
+    assert.equal(world.objects.get(dropped)!.has(chunk.chunk_id), false, 'the queued copy was removed');
+    assert.deepEqual((await view()).replicas.map((r: { node_id: string }) => r.node_id).sort(), [survivor, other].sort());
+  });
+
+  test('race: a delete that finishes between the repair write and its commit makes the commit stale', async () => {
+    const { chunk, put, view, dropped, survivor, other } = await replacedCopy();
+    const v2 = (await view()).version; // the repair read the set before writing
+    world.objects.get(dropped)!.set(chunk.chunk_id, world.objects.get(survivor)!.get(chunk.chunk_id)!);
+    assert.equal(await svc.cleanupOnce(), 1); // ...and the cleanup deleted that fresh copy meanwhile
+    const commit = await put({ expected_version: v2, replicas: [survivor, other, dropped].sort() });
+    assert.equal(commit.statusCode, 409, 'committing a location whose bytes were just deleted must fail');
+    assert.equal(commit.json().error.code, 'STALE_VERSION');
+    // Correct retry: re-read, rewrite, commit. The cleanup then leaves the referenced copy alone.
+    const v3 = (await view()).version;
+    world.objects.get(dropped)!.set(chunk.chunk_id, world.objects.get(survivor)!.get(chunk.chunk_id)!);
+    assert.equal((await put({ expected_version: v3, replicas: [survivor, other, dropped].sort() })).statusCode, 200);
+    await pool.query("UPDATE cleanup_queue SET status = 'PENDING', next_run_at = now() WHERE chunk_id = $1", [chunk.chunk_id]);
+    await svc.cleanupOnce();
+    assert.equal(world.objects.get(dropped)!.has(chunk.chunk_id), true, 'a referenced copy is never deleted');
+  });
+
+  test('race: a commit that wins first makes the queued cleanup a no-op', async () => {
+    const { chunk, put, view, dropped, survivor, other } = await replacedCopy();
+    world.objects.get(dropped)!.set(chunk.chunk_id, world.objects.get(survivor)!.get(chunk.chunk_id)!);
+    assert.equal((await put({ expected_version: (await view()).version, replicas: [survivor, other, dropped].sort() })).statusCode, 200);
+    const gate = gateDeletes();
+    let deleted = false;
+    void gate.startedP.then(() => (deleted = true));
+    await svc.cleanupOnce();
+    gate.release();
+    assert.equal(deleted, false, 'no DELETE is sent for a copy that is referenced again');
+    assert.equal(world.objects.get(dropped)!.has(chunk.chunk_id), true);
   });
 
   test('reverse lookup by node pages with a high-water mark', async () => {

@@ -347,6 +347,10 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
       } catch (err) {
         if (err instanceof UpstreamError && err.code === 'STALE_VERSION') continue; // re-read and re-plan once
         if (err instanceof UpstreamError && err.code === 'FILE_NOT_AVAILABLE') return finish(t, 'CANCELLED', { error: 'FILE_NOT_AVAILABLE' });
+        // Metadata is deleting an old copy on this target (ADR 0010): back off and redo the whole repair later.
+        if (err instanceof UpstreamError && err.code === 'CLEANUP_IN_PROGRESS') {
+          return finish(t, t.attempts >= cfg.maxAttempts ? 'FAILED' : 'RETRY_WAIT', { error: 'CLEANUP_IN_PROGRESS' });
+        }
         throw err;
       }
       repairs.inc({ result: 'success' });

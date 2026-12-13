@@ -23,6 +23,7 @@ const world = {
   objects: new Map<string, Map<number, Buffer>>(),
   chunks: new Map<number, FakeChunk>(),
   staleOnce: new Set<number>(),
+  cleanupBusyOnce: new Set<number>(),
   failPuts: new Set<string>(),
   puts: [] as string[],
 };
@@ -33,6 +34,7 @@ function resetWorld() {
   }
   world.chunks.clear();
   world.staleOnce.clear();
+  world.cleanupBusyOnce.clear();
   world.failPuts.clear();
   world.puts.length = 0;
 }
@@ -77,6 +79,7 @@ const fake = createServer((req: IncomingMessage, res) => {
       if (req.method === 'GET') return send(res, 200, view(id, c));
       const b = JSON.parse(body.toString()) as { expected_version: number; replicas: string[]; hash?: string };
       if (c.file_status !== 'AVAILABLE') return send(res, 409, { code: 'FILE_NOT_AVAILABLE', message: 'deleted' });
+      if (world.cleanupBusyOnce.delete(id)) return send(res, 409, { code: 'CLEANUP_IN_PROGRESS', message: 'copy being deleted' });
       if (world.staleOnce.delete(id)) {
         c.version++; // a concurrent writer won the race
         return send(res, 409, { code: 'STALE_VERSION', message: 'stale' });
@@ -243,6 +246,22 @@ describe('repair safety', () => {
     await svc.runTasksOnce();
     const t = (await tasks()).find((x) => Number(x.chunk_id) === id)!;
     assert.equal(t.status, 'SUCCEEDED');
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
+  });
+
+  test('CLEANUP_IN_PROGRESS on commit is a clean retry (RETRY_WAIT), then the next run commits', async () => {
+    const [id] = seedFile(8, 110, 2).slice(1);
+    world.status.set('storage-2', 'DOWN');
+    world.cleanupBusyOnce.add(id!);
+    await nodeDown('storage-2');
+    await svc.scanInboxOnce();
+    await svc.runTasksOnce();
+    const row = (await pool.query('SELECT status, last_error FROM replication_tasks WHERE chunk_id = $1', [id])).rows[0];
+    assert.equal(row.status, 'RETRY_WAIT');
+    assert.equal(row.last_error, 'CLEANUP_IN_PROGRESS');
+    await pool.query('UPDATE replication_tasks SET next_run_at = now()');
+    await svc.runTasksOnce();
+    assert.equal((await pool.query('SELECT status FROM replication_tasks WHERE chunk_id = $1', [id])).rows[0].status, 'SUCCEEDED');
     assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
   });
 

@@ -1,6 +1,6 @@
 // Metadata service: the entry point for files. Splits uploads into chunks, places and verifies replicas,
 // serves ordered downloads with replica fallback, and owns the authoritative replica locations.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import multipart from '@fastify/multipart';
@@ -142,8 +142,11 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
   async function enqueueCleanup(client: pg.PoolClient | pg.Pool, chunkId: string | number, nodes: string[], reason: string) {
     for (const node of new Set(nodes)) {
       await client.query(
+        // A CLAIMED job keeps its claim: its delete is already in flight and satisfies the new request too.
         `INSERT INTO cleanup_queue (chunk_id, node_id, reason) VALUES ($1, $2, $3)
-         ON CONFLICT (chunk_id, node_id, reason) DO UPDATE SET status = 'PENDING', next_run_at = now(), finished_at = NULL`,
+         ON CONFLICT (chunk_id, node_id, reason) DO UPDATE
+           SET status = CASE WHEN cleanup_queue.status = 'CLAIMED' THEN 'CLAIMED' ELSE 'PENDING' END,
+               next_run_at = now(), finished_at = NULL`,
         [chunkId, node, reason],
       );
     }
@@ -601,6 +604,17 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
           if (JSON.stringify(current) === JSON.stringify(wanted)) return { replay: true };
           return { error: errors.conflict('STALE_VERSION', 'Replica set changed; re-read and re-plan.', { current_version: row.version }) };
         }
+        if (added.length) {
+          // Fencing: a claimed cleanup may be deleting this very copy right now (its DELETE is on the wire).
+          const busy = await c.query<{ node_id: string }>(
+            `SELECT node_id FROM cleanup_queue WHERE chunk_id = $1 AND node_id = ANY($2) AND status = 'CLAIMED'`, [id, added],
+          );
+          if (busy.rowCount) {
+            return { error: errors.conflict('CLEANUP_IN_PROGRESS', 'A copy on this node is being deleted; retry after it finishes.', {
+              nodes: busy.rows.map((r) => r.node_id), current_version: row.version,
+            }) };
+          }
+        }
         const removed = current.filter((n) => !wanted.includes(n));
         await c.query('DELETE FROM chunk_locations WHERE chunk_id = $1 AND node_id = ANY($2)', [id, removed]);
         for (const n of added) await c.query('INSERT INTO chunk_locations (chunk_id, node_id) VALUES ($1, $2)', [id, n]);
@@ -659,15 +673,45 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
     },
   );
 
-  /** Physical cleanup: delete unreferenced copies. A copy that is referenced again is left alone. */
+  /**
+   * Physical cleanup of unreferenced copies, fenced against concurrent repair (ADR 0010).
+   * 1. Claim (short tx, chunk row locked): re-check the copy is unreferenced, mark CLAIMED with a token and lease.
+   * 2. REST DELETE outside any transaction (3 s timeout, well inside the 60 s lease).
+   * 3. Finish (short tx, chunk row locked): DONE only if the token still matches, and bump chunks.version so a
+   *    repair that read the replica set before the delete must re-read and rewrite.
+   * A crashed worker leaves an expired claim; any worker re-claims it and repeats the idempotent delete.
+   */
+  async function claimCleanup(jobId: string, chunkId: string, nodeId: string): Promise<{ token: string; attempts: number } | 'referenced' | null> {
+    return withTx(pool, async (c) => {
+      await c.query('SELECT 1 FROM chunks WHERE id = $1 FOR UPDATE', [chunkId]); // serialises with PUT /chunks/{id}/replicas
+      const job = (await c.query<{ attempts: number }>(
+        `SELECT attempts FROM cleanup_queue WHERE id = $1
+            AND ((status = 'PENDING' AND next_run_at <= now()) OR (status = 'CLAIMED' AND claim_until < now()))
+          FOR UPDATE SKIP LOCKED`, [jobId],
+      )).rows[0];
+      if (!job) return null; // another worker took it, or it is no longer due
+      const referenced = await c.query('SELECT 1 FROM chunk_locations WHERE chunk_id = $1 AND node_id = $2', [chunkId, nodeId]);
+      if (referenced.rowCount) {
+        await c.query(`UPDATE cleanup_queue SET status = 'DONE', finished_at = now(), last_error = 'referenced again; not deleted',
+                         claim_token = NULL, claim_until = NULL WHERE id = $1`, [jobId]);
+        return 'referenced';
+      }
+      const token = randomUUID();
+      await c.query(
+        `UPDATE cleanup_queue SET status = 'CLAIMED', claim_token = $2, claim_until = now() + interval '60 seconds', attempts = attempts + 1
+          WHERE id = $1`, [jobId, token],
+      );
+      return { token, attempts: job.attempts + 1 };
+    });
+  }
+
   async function cleanupOnce(): Promise<number> {
-    const jobs = await pool.query<{ id: string; chunk_id: string; node_id: string; attempts: number }>(
-      `UPDATE cleanup_queue q SET attempts = attempts + 1, next_run_at = now() + interval '30 seconds'
-        WHERE q.id IN (SELECT id FROM cleanup_queue WHERE status = 'PENDING' AND next_run_at <= now()
-                        ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED)
-        RETURNING q.id, q.chunk_id, q.node_id, q.attempts`,
+    const due = await pool.query<{ id: string; chunk_id: string; node_id: string }>(
+      `SELECT id, chunk_id, node_id FROM cleanup_queue
+        WHERE (status = 'PENDING' AND next_run_at <= now()) OR (status = 'CLAIMED' AND claim_until < now())
+        ORDER BY id LIMIT 20`,
     );
-    if (!jobs.rowCount) return 0;
+    if (!due.rowCount) return 0;
     let nodes: Map<string, NodeInfo>;
     try {
       nodes = new Map((await membership.all()).map((n) => [n.id, n]));
@@ -675,21 +719,35 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
       return 0;
     }
     let done = 0;
-    for (const j of jobs.rows) {
-      const referenced = await pool.query('SELECT 1 FROM chunk_locations WHERE chunk_id = $1 AND node_id = $2', [j.chunk_id, j.node_id]);
-      const node = nodes.get(j.node_id);
-      try {
-        if (!referenced.rowCount) {
-          if (!node || node.status !== 'UP') throw new Error('node not UP');
-          await deleteChunk(peers, node, Number(j.chunk_id));
-        }
-        await pool.query(`UPDATE cleanup_queue SET status = 'DONE', finished_at = now(), last_error = NULL WHERE id = $1`, [j.id]);
+    for (const j of due.rows) {
+      const claim = await claimCleanup(j.id, j.chunk_id, j.node_id);
+      if (claim === null) continue;
+      if (claim === 'referenced') {
         done++;
+        continue;
+      }
+      try {
+        const node = nodes.get(j.node_id);
+        if (!node || node.status !== 'UP') throw new Error('node not UP');
+        await deleteChunk(peers, node, Number(j.chunk_id));
+        const finished = await withTx(pool, async (c) => {
+          await c.query('SELECT 1 FROM chunks WHERE id = $1 FOR UPDATE', [j.chunk_id]);
+          const res = await c.query(
+            `UPDATE cleanup_queue SET status = 'DONE', finished_at = now(), last_error = NULL, claim_token = NULL, claim_until = NULL
+              WHERE id = $1 AND status = 'CLAIMED' AND claim_token = $2`, [j.id, claim.token],
+          );
+          if (res.rowCount) await c.query('UPDATE chunks SET version = version + 1 WHERE id = $1', [j.chunk_id]);
+          return res.rowCount === 1;
+        });
+        if (finished) done++;
       } catch (err) {
-        const backoff = Math.min(300, 2 ** Math.min(j.attempts, 8));
-        await pool.query(`UPDATE cleanup_queue SET last_error = $2, next_run_at = now() + make_interval(secs => $3) WHERE id = $1`, [
-          j.id, (err as Error).message.slice(0, 200), backoff,
-        ]);
+        const backoff = Math.min(300, 2 ** Math.min(claim.attempts, 8));
+        await pool.query(
+          `UPDATE cleanup_queue SET status = 'PENDING', claim_token = NULL, claim_until = NULL, last_error = $3,
+                  next_run_at = now() + make_interval(secs => $4)
+            WHERE id = $1 AND status = 'CLAIMED' AND claim_token = $2`,
+          [j.id, claim.token, (err as Error).message.slice(0, 200), backoff],
+        );
       }
     }
     return done;
