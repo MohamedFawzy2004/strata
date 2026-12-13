@@ -254,7 +254,8 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
     name: opts.service,
     onClose: (fn) => void closers.push(fn),
     isDraining: () => draining,
-    async listen(port, host = '0.0.0.0') {
+    // HOST lets the local profile bind to loopback; containers keep the all-interfaces default.
+    async listen(port, host = process.env.HOST || '0.0.0.0') {
       const address = await app.listen({ port, host });
       const shutdown = async (signal: string) => {
         if (draining) return;

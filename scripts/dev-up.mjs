@@ -30,7 +30,7 @@ const url = (port) => `http://${host}:${port}`;
 const T = { metadata: need('TOKEN_METADATA'), replication: need('TOKEN_REPLICATION'), registry: need('TOKEN_REGISTRY'), storage: need('TOKEN_STORAGE') };
 const tokens = (...names) => names.map((n) => `${n}=${T[n]}`).join(',');
 const PORTS = { auth: 7101, metadata: 7102, registry: 7104, replication: 7105, storage: [7110, 7111, 7112] };
-const common = { NODE_ENV: 'development', OPERATOR_TOKEN: need('OPERATOR_TOKEN'), LOG_LEVEL: process.env.LOG_LEVEL ?? 'info' };
+const common = { HOST: '127.0.0.1', NODE_ENV: 'development', OPERATOR_TOKEN: need('OPERATOR_TOKEN'), LOG_LEVEL: process.env.LOG_LEVEL ?? 'info' };
 const storageUrls = PORTS.storage.map((p, i) => `storage-${i}=${url(p)}`).join(',');
 
 const services = [

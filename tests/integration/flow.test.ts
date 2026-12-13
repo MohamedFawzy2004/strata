@@ -5,7 +5,7 @@ import { before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { expectedChunks, FIXTURE_BYTES, FIXTURE_SHA256, fixtureBytes } from '../support/fixture.ts';
-import { asMetadata, download, json, newUser, operator, post, requireProfile, upload, URLS, waitUntil } from '../support/live.ts';
+import { asMetadata, asStorage, download, json, newUser, operator, post, requireProfile, upload, URLS, waitUntil } from '../support/live.ts';
 
 const sample = fixtureBytes();
 const expected = expectedChunks(sample);
@@ -45,6 +45,20 @@ describe('membership (B18-B20)', () => {
     assert.deepEqual(ids, ['storage-0', 'storage-1', 'storage-2']);
     const anon = await json(`${URLS.registry}/nodes?status=UP`);
     assert.equal(anon.status, 403);
+  });
+});
+
+describe('heartbeat fencing (B19)', () => {
+  test('a stale epoch or a repeated sequence cannot advance last_seen', async () => {
+    const node = async () => (await json(`${URLS.registry}/nodes?status=ALL`, { headers: operator() })).body.data.nodes.find((n: { id: string }) => n.id === 'storage-0');
+    const before = await node();
+    const stale = await post(`${URLS.registry}/nodes/storage-0/heartbeat`, { epoch: before.epoch - 1 || 1, seq: 999_999, boot_id: '00000000-0000-4000-8000-000000000000' }, asStorage());
+    assert.equal(stale.status, 409);
+    assert.ok(['STALE_EPOCH', 'STALE_SEQUENCE'].includes(stale.body.error.code), stale.body.error.code);
+    const wrongCaller = await post(`${URLS.registry}/nodes/storage-0/heartbeat`, { epoch: before.epoch, seq: 1, boot_id: '00000000-0000-4000-8000-000000000000' }, asMetadata());
+    assert.equal(wrongCaller.status, 403);
+    const afterNode = await node();
+    assert.ok(Date.parse(afterNode.last_seen) - Date.parse(before.last_seen) < 6000, 'only the real node advanced it (on its 5 s schedule)');
   });
 });
 
@@ -163,6 +177,24 @@ describe('storage objects and chaos (B12-B17)', () => {
     assert.equal((await json(`${base}/chaos`, { method: 'DELETE', headers: operator() })).status, 200);
     const healed = await json(`${base}/objects/1`, { headers: asMetadata() });
     assert.notEqual(healed.status, 503);
+  });
+});
+
+describe('no readable replica (B08 negative)', () => {
+  test('both replicas failing gives a controlled 503 before any bytes are sent', async () => {
+    const res = await upload(Buffer.from('one chunk on storage-0 and storage-1'), 'one.txt', alice.auth);
+    const id = res.body.data.file_id;
+    for (const i of [0, 1]) assert.equal((await post(`${URLS.storage[i]}/chaos/error-rate`, { probability: 1, ttl_s: 30 }, operator())).status, 200);
+    try {
+      const dl = await json(`${URLS.metadata}/files/${id}/download`, { headers: alice.auth });
+      assert.equal(dl.status, 503);
+      assert.equal(dl.body.error.code, 'NO_READABLE_REPLICA');
+      assert.equal(dl.headers.get('content-type')?.startsWith('application/json'), true, 'an envelope, not a truncated octet stream');
+    } finally {
+      for (const i of [0, 1]) await json(`${URLS.storage[i]}/chaos`, { method: 'DELETE', headers: operator() });
+    }
+    const healed = await download(id, alice.auth);
+    assert.equal(healed.status, 200);
   });
 });
 

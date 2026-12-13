@@ -16,6 +16,7 @@ const need = (k: string) => {
 };
 export const operator = () => ({ 'x-strata-operator-token': need('OPERATOR_TOKEN') });
 export const asMetadata = () => ({ 'x-strata-caller': 'metadata', 'x-strata-token': need('TOKEN_METADATA') });
+export const asStorage = () => ({ 'x-strata-caller': 'storage', 'x-strata-token': need('TOKEN_STORAGE') });
 
 export async function json(url: string, init: RequestInit = {}) {
   const res = await fetch(url, { ...init, signal: AbortSignal.timeout(30_000) });
