@@ -1,0 +1,67 @@
+# Three Storage nodes: a StatefulSet gives each pod a stable ordinal name (storage-0..2), a stable DNS
+# name through the headless Service, and its own PVC (chunk files + SQLite catalog under /data).
+# NODE_ID is the pod name; BASE_URL is the ordinal DNS name that Registry's NODE_URLS allow-list expects.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: storage-config, labels: { app.kubernetes.io/name: storage } }
+data:
+  PORT: "7103"
+  DATA_DIR: "/data"
+  REGISTRY_URL: "http://registry:7104"
+  DRAIN_MS: "3000"
+  LOG_LEVEL: "info"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: storage
+  labels: { app.kubernetes.io/name: storage, app.kubernetes.io/component: service }
+spec:
+  serviceName: storage
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector: { matchLabels: { app.kubernetes.io/name: storage } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: storage, app.kubernetes.io/component: service, app.kubernetes.io/part-of: strata }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "7103", prometheus.io/path: /metrics }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: storage
+          image: strata/storage:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: http, containerPort: 7103 }]
+          env:
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: BASE_URL
+              value: "http://$(NODE_ID).storage.strata.svc.cluster.local:7103"
+          envFrom:
+            - configMapRef: { name: storage-config }
+            - secretRef: { name: storage-secrets }
+          resources: { requests: { cpu: 25m, memory: 80Mi }, limits: { cpu: 500m, memory: 256Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          startupProbe: { httpGet: { path: /health, port: http }, periodSeconds: 2, failureThreshold: 30 }
+          livenessProbe: { httpGet: { path: /health, port: http }, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3 }
+          readinessProbe: { httpGet: { path: /ready, port: http }, periodSeconds: 3, timeoutSeconds: 2, failureThreshold: 1 }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 16Mi } }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 512Mi } } }
+---
+# Headless: gives storage-N.storage.strata.svc.cluster.local per pod. Not-ready pods keep their DNS
+# name so a restarting node can re-register under the same identity.
+apiVersion: v1
+kind: Service
+metadata: { name: storage, labels: { app.kubernetes.io/name: storage } }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app.kubernetes.io/name: storage }
+  ports: [{ name: http, port: 7103, targetPort: http }]

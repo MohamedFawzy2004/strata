@@ -1,0 +1,16 @@
+# kubectl apply -k deploy/k8s   (after: node scripts/k8s-secrets.mjs | kubectl apply -f -)
+# 11 application pods: auth 2, metadata 2, registry 2, replication 2, storage 3 (+ 4 private databases).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: strata
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - services.yaml
+  - storage.yaml
+images:
+  - { name: strata/auth, newTag: dev }
+  - { name: strata/metadata, newTag: dev }
+  - { name: strata/registry, newTag: dev }
+  - { name: strata/replication, newTag: dev }
+  - { name: strata/storage, newTag: dev }
