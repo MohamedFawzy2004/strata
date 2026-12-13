@@ -201,7 +201,8 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
         updated_at: r.updated_at.toISOString(), finished_at: r.finished_at?.toISOString() ?? null,
       }));
       const scans = await pool.query(
-        `SELECT id, file_id, status, checked, healthy, corrupt, missing, repairs_queued, lost_chunks, created_at, finished_at
+        `SELECT id, file_id, status, checked, healthy, corrupt, missing, unreachable, unknown, inconclusive, repairs_queued, lost_chunks,
+                created_at, finished_at
            FROM integrity_scans ORDER BY created_at DESC LIMIT 5`,
       );
       return ok('replication', req.id, { tasks: rows, next_cursor: res.rows.length > q.limit ? rows[rows.length - 1]!.id : null, scans: scans.rows });
@@ -406,68 +407,123 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
   }
 
   /** Integrity: verify every registered replica of the scan scope; drop bad copies only when a good one exists. */
+  type ReadOutcome = 'HEALTHY' | 'MISSING' | 'MISMATCH' | 'UNREACHABLE' | 'UNKNOWN';
+  type Verdict = 'HEALTHY' | 'MISSING' | 'CORRUPT' | 'UNREACHABLE' | 'UNKNOWN';
+
+  /** One read of one replica. Only the node's own answer counts as evidence; everything else is UNKNOWN. */
+  async function readOnce(node: NodeInfo, c: { chunk_id: number; size: number; hash: string }): Promise<ReadOutcome> {
+    let res: Response;
+    try {
+      res = await request(`${node.base_url}/objects/${c.chunk_id}`, { caller: self, timeoutMs: 5000 });
+    } catch {
+      return 'UNREACHABLE'; // refused, reset or timed out: says nothing about the copy
+    }
+    const answeredBy = res.headers.get('x-node-id');
+    if (res.status === 404) {
+      const body = (await res.json().catch(() => null)) as { error?: { code?: string; details?: { node_id?: string } } } | null;
+      const fromNode = body?.error?.details?.node_id;
+      const own = body?.error?.code === 'OBJECT_NOT_FOUND' && (fromNode === undefined || fromNode === node.id);
+      return own ? 'MISSING' : 'UNKNOWN';
+    }
+    if (res.status !== 200 || (answeredBy !== null && answeredBy !== node.id)) {
+      await res.body?.cancel();
+      return 'UNKNOWN'; // 5xx/chaos, or a different node answered: not evidence either way
+    }
+    let bytes: Buffer;
+    try {
+      bytes = Buffer.from(await res.arrayBuffer());
+    } catch {
+      return 'UNREACHABLE'; // transfer aborted mid-body
+    }
+    return bytes.length === c.size && sha256(bytes) === c.hash ? 'HEALTHY' : 'MISMATCH';
+  }
+
+  /** MISSING and CORRUPT need two consistent reads; a single good read is enough for HEALTHY. */
+  async function probe(node: NodeInfo | undefined, c: { chunk_id: number; size: number; hash: string }): Promise<Verdict> {
+    if (!node || node.status !== 'UP') return 'UNREACHABLE';
+    const first = await readOnce(node, c);
+    if (first !== 'MISSING' && first !== 'MISMATCH') return first;
+    const second = await readOnce(node, c);
+    if (second === first) return first === 'MISMATCH' ? 'CORRUPT' : 'MISSING';
+    return second === 'HEALTHY' ? 'HEALTHY' : 'UNKNOWN';
+  }
+
+  /**
+   * One leased page of the oldest RUNNING scan. Leasing (SKIP LOCKED + lease_until) keeps two Replication pods
+   * from scanning the same page; a crashed pod's lease expires and another continues from cursor_id.
+   */
   async function integrityOnce(): Promise<number> {
+    const token = randomUUID();
     const scan = (await pool.query<{ id: string; file_id: string | null; cursor_id: string }>(
-      `SELECT id, file_id, cursor_id FROM integrity_scans WHERE status = 'RUNNING' ORDER BY created_at LIMIT 1`,
+      `UPDATE integrity_scans SET claim_token = $1, lease_until = now() + interval '120 seconds'
+        WHERE id = (SELECT id FROM integrity_scans WHERE status = 'RUNNING' AND (lease_until IS NULL OR lease_until < now())
+                     ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING id, file_id, cursor_id`, [token],
     )).rows[0];
     if (!scan) return 0;
+    const deadline = Date.now() + 60_000; // stay well inside the lease
     const page = await internalChunks({ after_id: scan.cursor_id, limit: 50, ...(scan.file_id ? { file_id: scan.file_id } : {}) });
     const all = new Map((await nodes()).map((n) => [n.id, n]));
-    const tally = { checked: 0, healthy: 0, corrupt: 0, missing: 0, queued: 0, lost: 0 };
+    const tally = { checked: 0, healthy: 0, corrupt: 0, missing: 0, unreachable: 0, unknown: 0, inconclusive: 0, queued: 0, lost: 0 };
+    let last = Number(scan.cursor_id);
+    let complete = true;
     for (const c of page.items) {
-      const good: string[] = [];
+      if (Date.now() > deadline) {
+        complete = false;
+        break;
+      }
+      const verdicts = new Map<string, Verdict>();
       for (const nodeId of c.replicas) {
+        const v = await probe(all.get(nodeId), c);
+        verdicts.set(nodeId, v);
         tally.checked++;
-        const node = all.get(nodeId);
-        if (!node || node.status !== 'UP') continue; // unreachable nodes are handled by NodeDown repair
-        const res = await request(`${node.base_url}/objects/${c.chunk_id}`, { caller: self, timeoutMs: 5000 }).catch(() => undefined);
-        if (!res || res.status === 404) {
-          await res?.body?.cancel();
-          tally.missing++;
-          findings.inc({ kind: 'missing' });
-          continue;
-        }
-        if (res.status !== 200) {
-          await res.body?.cancel();
-          good.push(nodeId); // transient error (e.g. chaos): not evidence of corruption
-          continue;
-        }
-        const b = Buffer.from(await res.arrayBuffer());
-        if (b.length === c.size && sha256(b) === c.hash) {
-          good.push(nodeId);
-          tally.healthy++;
-        } else {
-          tally.corrupt++;
-          findings.inc({ kind: 'corrupt' });
-          app.log.error({ chunk_id: c.chunk_id, node_id: nodeId, event: 'integrity_corrupt' }, 'corrupt replica detected');
+        if (v === 'HEALTHY') tally.healthy++;
+        else if (v === 'MISSING') tally.missing++;
+        else if (v === 'CORRUPT') tally.corrupt++;
+        else if (v === 'UNREACHABLE') tally.unreachable++;
+        else tally.unknown++;
+        if (v === 'MISSING' || v === 'CORRUPT') {
+          findings.inc({ kind: v === 'MISSING' ? 'missing' : 'corrupt' });
+          app.log.error({ chunk_id: c.chunk_id, node_id: nodeId, verdict: v, event: 'integrity_bad_replica' }, 'confirmed bad replica');
         }
       }
-      const bad = c.replicas.filter((r) => all.get(r)?.status === 'UP' && !good.includes(r));
-      if (bad.length === 0) continue;
-      if (good.length === 0) {
-        tally.lost++;
-        findings.inc({ kind: 'no_valid_copy' });
-        app.log.error({ chunk_id: c.chunk_id, event: 'integrity_lost' }, 'no verified replica remains; left degraded, not invented');
+      last = c.chunk_id;
+      const verified = c.replicas.filter((r) => verdicts.get(r) === 'HEALTHY');
+      const confirmedBad = c.replicas.filter((r) => ['MISSING', 'CORRUPT'].includes(verdicts.get(r)!));
+      const unverified = c.replicas.filter((r) => ['UNREACHABLE', 'UNKNOWN'].includes(verdicts.get(r)!));
+      if (unverified.length) tally.inconclusive++;
+      if (!confirmedBad.length) continue;
+      if (!verified.length) {
+        // Never act without a verified copy. Lost only when every replica is confirmed bad.
+        if (!unverified.length) {
+          tally.lost++;
+          findings.inc({ kind: 'no_valid_copy' });
+          app.log.error({ chunk_id: c.chunk_id, event: 'integrity_lost' }, 'every replica confirmed bad; left degraded, not invented');
+        }
         continue;
       }
       try {
         await callJson(`${cfg.metadataUrl}/chunks/${c.chunk_id}/replicas`, {
           method: 'PUT', caller: self, timeoutMs: 3000,
-          json: { expected_version: c.version, replicas: c.replicas.filter((r) => !bad.includes(r)), hash: c.hash },
+          json: { expected_version: c.version, replicas: c.replicas.filter((r) => !confirmedBad.includes(r)), hash: c.hash },
         });
-        if (await enqueue(c.chunk_id, 'INTEGRITY', bad[0]!, null)) tally.queued++;
+        if (await enqueue(c.chunk_id, 'INTEGRITY', confirmedBad[0]!, null)) tally.queued++;
       } catch (err) {
-        app.log.warn({ chunk_id: c.chunk_id, err: (err as Error).message }, 'integrity fix deferred');
+        app.log.warn({ chunk_id: c.chunk_id, err: (err as Error).message }, 'integrity fix deferred (set changed; the next scan re-checks)');
       }
     }
-    const last = page.items.at(-1)?.chunk_id ?? Number(scan.cursor_id);
-    await pool.query(
-      `UPDATE integrity_scans SET cursor_id = GREATEST(cursor_id, $2), checked = checked + $3, healthy = healthy + $4, corrupt = corrupt + $5,
-              missing = missing + $6, repairs_queued = repairs_queued + $7, lost_chunks = lost_chunks + $8,
-              status = CASE WHEN $9 THEN 'DONE' ELSE status END, finished_at = CASE WHEN $9 THEN now() ELSE NULL END
-        WHERE id = $1`,
-      [scan.id, last, tally.checked, tally.healthy, tally.corrupt, tally.missing, tally.queued, tally.lost, page.next_cursor === null],
+    const done = complete && page.next_cursor === null;
+    const saved = await pool.query(
+      `UPDATE integrity_scans SET cursor_id = GREATEST(cursor_id, $3), checked = checked + $4, healthy = healthy + $5, corrupt = corrupt + $6,
+              missing = missing + $7, unreachable = unreachable + $8, unknown = unknown + $9, inconclusive = inconclusive + $10,
+              repairs_queued = repairs_queued + $11, lost_chunks = lost_chunks + $12,
+              status = CASE WHEN $13 THEN 'DONE' ELSE status END, finished_at = CASE WHEN $13 THEN now() ELSE NULL END,
+              claim_token = NULL, lease_until = NULL
+        WHERE id = $1 AND claim_token = $2`,
+      [scan.id, token, last, tally.checked, tally.healthy, tally.corrupt, tally.missing, tally.unreachable, tally.unknown,
+        tally.inconclusive, tally.queued, tally.lost, done],
     );
+    if (!saved.rowCount) app.log.warn({ scan_id: scan.id }, 'scan lease lost; page results discarded (another worker continues)');
     return tally.checked;
   }
 

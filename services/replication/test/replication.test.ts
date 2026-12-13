@@ -25,6 +25,12 @@ const world = {
   staleOnce: new Set<number>(),
   cleanupBusyOnce: new Set<number>(),
   failPuts: new Set<string>(),
+  // Read faults on a node that the Registry still reports UP.
+  dropGet: new Set<string>(), // connection reset (timeout / unreachable)
+  errorGet: new Set<string>(), // 503 from the node (e.g. chaos error-rate)
+  foreign404: new Set<string>(), // 404 that is not the storage node's own OBJECT_NOT_FOUND
+  wrongIdentity: new Set<string>(), // another node answers on this address (misrouted DNS/ordinal)
+  badReads: new Map<string, number>(), // "node:id" -> number of tampered reads before good ones
   puts: [] as string[],
 };
 function resetWorld() {
@@ -36,6 +42,11 @@ function resetWorld() {
   world.staleOnce.clear();
   world.cleanupBusyOnce.clear();
   world.failPuts.clear();
+  world.dropGet.clear();
+  world.errorGet.clear();
+  world.foreign404.clear();
+  world.wrongIdentity.clear();
+  world.badReads.clear();
   world.puts.length = 0;
 }
 
@@ -94,6 +105,15 @@ const fake = createServer((req: IncomingMessage, res) => {
       const store = world.objects.get(node)!;
       if (world.status.get(node) === 'DOWN') return void res.destroy();
       if (req.method === 'GET') {
+        if (world.dropGet.has(node)) return void res.destroy();
+        if (world.errorGet.has(node)) return send(res, 503, { code: 'CHAOS_INJECTED', message: 'injected' });
+        if (world.foreign404.has(node)) return send(res, 404, { code: 'ROUTE_NOT_FOUND', message: 'not a storage node' });
+        if (world.wrongIdentity.has(node)) return send(res, 404, { code: 'OBJECT_NOT_FOUND', message: 'missing', details: { node_id: 'storage-9' } });
+        const left = world.badReads.get(`${node}:${id}`) ?? 0;
+        if (left > 0 && store.has(id)) {
+          world.badReads.set(`${node}:${id}`, left - 1);
+          return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(Buffer.from(store.get(id)!).fill(0x41, 0, 4));
+        }
         const b = store.get(id);
         if (!b) return send(res, 404, { code: 'OBJECT_NOT_FOUND', message: 'missing' });
         return res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(b);
@@ -250,7 +270,7 @@ describe('repair safety', () => {
   });
 
   test('CLEANUP_IN_PROGRESS on commit is a clean retry (RETRY_WAIT), then the next run commits', async () => {
-    const [id] = seedFile(8, 110, 2).slice(1);
+    const [id] = seedFile(9, 120, 2).slice(1);
     world.status.set('storage-2', 'DOWN');
     world.cleanupBusyOnce.add(id!);
     await nodeDown('storage-2');
@@ -335,5 +355,85 @@ describe('sweep and integrity', () => {
     assert.equal(listing.json().data.tasks[0].cause, 'INTEGRITY');
     const anon = await app.inject({ method: 'GET', url: '/replication/tasks' });
     assert.equal(anon.statusCode, 403);
+  });
+
+  const scanFile = async (fileId: number) => {
+    const started = await app.inject({ method: 'POST', url: '/integrity/check', headers: operator, payload: { file_id: fileId } });
+    const scanId = started.json().data.scan_id;
+    while ((await pool.query('SELECT status FROM integrity_scans WHERE id = $1', [scanId])).rows[0].status === 'RUNNING') await svc.integrityOnce();
+    return (await pool.query('SELECT * FROM integrity_scans WHERE id = $1', [scanId])).rows[0];
+  };
+  const activeTasks = async (chunkId: number) =>
+    (await pool.query("SELECT count(*)::int AS n FROM replication_tasks WHERE chunk_id = $1", [chunkId])).rows[0].n;
+
+  test('integrity: an unreachable replica is UNREACHABLE, never "missing", and is not removed', async () => {
+    const [id] = seedFile(10, 130, 1); // storage-0, storage-1
+    world.dropGet.add('storage-1'); // Registry still says UP; the connection fails
+    const scan = await scanFile(10);
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1'], 'no removal on a failed connection');
+    assert.equal(scan.missing, 0);
+    assert.equal(scan.unreachable, 1);
+    assert.equal(scan.healthy, 1);
+    assert.equal(await activeTasks(id!), 0);
+  });
+
+  test('integrity: a transient 5xx is UNKNOWN, not healthy, and never vouches for removing another copy', async () => {
+    const [id] = seedFile(11, 140, 1); // storage-0, storage-1
+    world.errorGet.add('storage-0');
+    world.objects.get('storage-1')!.set(id!, Buffer.from('tampered'));
+    const scan = await scanFile(11);
+    assert.equal(scan.healthy, 0, 'a 503 is not evidence of health');
+    assert.equal(scan.unknown, 1);
+    assert.equal(scan.corrupt, 1);
+    assert.equal(scan.lost_chunks, 0, 'not lost: one copy is merely unverified');
+    assert.equal(scan.inconclusive, 1);
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1'], 'nothing removed without a verified copy');
+  });
+
+  test('integrity: a 404 that is not the node\'s OBJECT_NOT_FOUND is UNKNOWN, not missing', async () => {
+    const [id] = seedFile(12, 150, 1);
+    world.foreign404.add('storage-1');
+    const scan = await scanFile(12);
+    assert.equal(scan.missing, 0);
+    assert.equal(scan.unknown, 1);
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
+  });
+
+  test('integrity: OBJECT_NOT_FOUND from a different node identity is UNKNOWN (storage identity isolation)', async () => {
+    const [id] = seedFile(16, 190, 1);
+    world.wrongIdentity.add('storage-1');
+    const scan = await scanFile(16);
+    assert.equal(scan.missing, 0);
+    assert.equal(scan.unknown, 1);
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
+  });
+
+  test('integrity: corruption is confirmed only by a second mismatching read', async () => {
+    const [id] = seedFile(13, 160, 1);
+    world.badReads.set(`storage-1:${id}`, 1); // one bad transfer, then good bytes
+    const scan = await scanFile(13);
+    assert.equal(scan.corrupt, 0);
+    assert.equal(scan.healthy, 2);
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0', 'storage-1']);
+  });
+
+  test('integrity: confirmed MISSING (storage OBJECT_NOT_FOUND) with a verified copy is removed and repaired', async () => {
+    const [id] = seedFile(14, 170, 1);
+    world.objects.get('storage-1')!.delete(id!);
+    const scan = await scanFile(14);
+    assert.equal(scan.missing, 1);
+    assert.equal(scan.repairs_queued, 1);
+    assert.deepEqual(world.chunks.get(id!)!.replicas, ['storage-0']);
+  });
+
+  test('integrity: two workers never process the same scan page twice', async () => {
+    seedFile(15, 180, 3); // 3 chunks, 6 replicas
+    const started = await app.inject({ method: 'POST', url: '/integrity/check', headers: operator, payload: { file_id: 15 } });
+    const scanId = started.json().data.scan_id;
+    await Promise.all([svc.integrityOnce(), svc.integrityOnce()]);
+    while ((await pool.query('SELECT status FROM integrity_scans WHERE id = $1', [scanId])).rows[0].status === 'RUNNING') await svc.integrityOnce();
+    const scan = (await pool.query('SELECT checked, healthy FROM integrity_scans WHERE id = $1', [scanId])).rows[0];
+    assert.equal(scan.checked, 6, 'each replica counted exactly once');
+    assert.equal(scan.healthy, 6);
   });
 });
