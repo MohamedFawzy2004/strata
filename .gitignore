@@ -26,3 +26,5 @@ test-results/
 tmp/
 .DS_Store
 Thumbs.db
+.release/
+reports/

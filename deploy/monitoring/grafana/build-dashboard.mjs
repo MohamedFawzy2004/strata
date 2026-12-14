@@ -465,6 +465,11 @@ const dashboard = {
   panels,
 };
 
+// --stdout prints the JSON instead of writing it (CI compares it with the committed file).
+if (process.argv.includes('--stdout')) {
+  process.stdout.write(JSON.stringify(dashboard, null, 2) + '\n');
+  process.exit(0);
+}
 const out = fileURLToPath(new URL('./dashboards/strata-overview.json', import.meta.url));
 writeFileSync(out, JSON.stringify(dashboard, null, 2) + '\n');
 console.log(`wrote ${out.split(/[\\/]/).slice(-3).join('/')}: ${panels.filter((p) => p.type !== 'row').length} panels`);

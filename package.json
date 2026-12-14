@@ -26,11 +26,14 @@
     "gate:ops": "node scripts/gate-ops.mjs",
     "monitor:up": "docker compose --env-file .env -f deploy/monitoring/compose.yaml up -d --wait",
     "monitor:down": "docker compose --env-file .env -f deploy/monitoring/compose.yaml stop",
-    "dashboard:build": "node deploy/monitoring/grafana/build-dashboard.mjs"
+    "dashboard:build": "node deploy/monitoring/grafana/build-dashboard.mjs",
+    "ci:static": "node scripts/ci/check-workflow.mjs && node scripts/ci/check-manifests.mjs",
+    "release": "node scripts/ci/release.mjs"
   },
   "devDependencies": {
     "@types/node": "24.19.5",
     "@types/pg": "8.23.1",
-    "typescript": "6.0.3"
+    "typescript": "6.0.3",
+    "yaml": "2.9.1"
   }
 }

@@ -1,0 +1,334 @@
+# Strata delivery pipeline: eight ordered stages.
+#
+#   1 lint ─> 2 unit ─┐
+#            3 integration ─> 4 build ─> 5 push ─> 6+7 staging (deploy, smoke, rollback) ─> 8 tag
+#
+# Pull requests and pushes to main run stages 1-4 only: read-only token, no secrets, nothing published.
+# Stages 5-8 run only from a manual workflow_dispatch on main (a trusted, owner-started run):
+#   mode=release         deploy the candidate over the last released bundle; tag it only if smoke passes
+#   mode=rollback-drill  deploy a candidate whose metadata readiness never passes; the job must roll back,
+#                        verify the previous digests and the seeded file's bytes, and STAY FAILED (no tag)
+# The release tag job uses the protected environment "release" (required reviewer = the owner).
+# Every third-party action is pinned to a full commit SHA. No job is triggered by tags or releases.
+name: pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: release (tag on success) or rollback-drill (must fail and roll back)
+        type: choice
+        options: [release, rollback-drill]
+        default: rollback-drill
+      version:
+        description: Release tag for mode=release, e.g. v1.0.0 (ignored by the drill)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: '24.19'
+  MINIKUBE_VERSION: v1.39.0
+  KUBERNETES_VERSION: v1.37.0
+
+jobs:
+  lint:
+    name: 1 lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - name: Project lint (architecture rules, secrets, private material, test hygiene, LF line endings)
+        run: npm run lint
+      - name: Type check (tsc --noEmit)
+        run: npm run typecheck
+      - name: Workflow policy (pinned actions, least privilege, stage order, no script injection)
+        run: node scripts/ci/check-workflow.mjs
+      - name: Manifests and static API drift
+        run: node scripts/ci/check-manifests.mjs
+      - name: Dependency audit (runtime dependencies)
+        run: npm audit --omit=dev --audit-level=high
+
+  unit:
+    name: 2 unit (${{ matrix.service }})
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [auth, metadata, registry, replication, storage]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - name: Throwaway secrets and this service's private database
+        env: { SERVICE: '${{ matrix.service }}' }
+        run: |
+          node scripts/dev-secrets.mjs
+          if [ "$SERVICE" != storage ]; then
+            docker compose --env-file .env -f deploy/compose.yaml up -d --wait "$SERVICE-db"
+          fi
+      - name: Unit tests with a JUnit report
+        working-directory: services/${{ matrix.service }}
+        env: { SERVICE: '${{ matrix.service }}' }
+        run: |
+          mkdir -p ../../reports
+          node --test --test-concurrency=1 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="../../reports/unit-$SERVICE.xml" \
+            "test/**/*.test.ts"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'unit-${{ matrix.service }}', path: reports/, retention-days: 14 }
+      - if: always()
+        run: docker compose --env-file .env -f deploy/compose.yaml down -v
+
+  integration:
+    name: 3 integration
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - name: Four private databases and nine service processes (3 Storage nodes, 2x Registry, 2x Replication)
+        run: |
+          node scripts/dev-secrets.mjs
+          npm run dev:db:up
+          mkdir -p logs reports
+          nohup node scripts/dev-up.mjs --ha > logs/dev-up.out 2>&1 &
+          for i in $(seq 1 60); do
+            n=0
+            for p in 7101 7102 7104 7105 7106 7107 7110 7111 7112; do
+              [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$p/ready")" = 200 ] && n=$((n+1))
+            done
+            echo "ready $n/9"; [ "$n" -eq 9 ] && exit 0; sleep 2
+          done
+          cat logs/dev-up.out; exit 1
+      - name: Live API drift (OpenAPI regenerated from the running services must equal contracts/)
+        run: |
+          node scripts/export-openapi.mjs
+          git diff --exit-code -- contracts/openapi
+          node scripts/routes-check.mjs
+      - name: Upload/download flow with checksums (14 tests)
+        timeout-minutes: 8
+        run: node --test --test-concurrency=1 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/integration.xml "tests/integration/**/*.test.ts"
+      - name: Storage node loss and recovery
+        timeout-minutes: 8
+        run: node --test --test-concurrency=1 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/recovery.xml "tests/recovery/**/*.test.ts"
+      - name: Common operations and dependency readiness (breaks and restores replication-db)
+        timeout-minutes: 5
+        run: node scripts/gate-ops.mjs
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration
+          retention-days: 14
+          path: |
+            reports/
+            logs/*.log
+      - name: Clean up only this job's processes and containers
+        if: always()
+        run: |
+          node scripts/dev-down.mjs || true
+          docker compose --env-file .env -f deploy/compose.yaml down -v
+
+  build:
+    name: 4 build (${{ matrix.service }})
+    needs: [unit, integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        service: [auth, metadata, registry, replication, storage]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Build from this commit and export the exact image
+        env: { SERVICE: '${{ matrix.service }}' }
+        run: |
+          docker build -f deploy/docker/Dockerfile --build-arg SERVICE="$SERVICE" --build-arg REVISION="$GITHUB_SHA" \
+            -t "strata-$SERVICE:$GITHUB_SHA" .
+          mkdir -p images
+          docker save -o "images/strata-$SERVICE.tar" "strata-$SERVICE:$GITHUB_SHA"
+          (cd images && sha256sum "strata-$SERVICE.tar" > "strata-$SERVICE.tar.sha256")
+          docker image inspect "strata-$SERVICE:$GITHUB_SHA" --format 'image id {{.Id}}  user {{.Config.User}}  size {{.Size}}'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'image-${{ matrix.service }}', path: images/, retention-days: 7, compression-level: 0 }
+
+  push:
+    name: 5 push to GHCR
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'image-*', path: images, merge-multiple: true }
+      - name: Verify, load and push the same five archives; write the digest lock
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          (cd images && sha256sum -c ./*.sha256)
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for s in auth metadata registry replication storage; do
+            docker load -i "images/strata-$s.tar"
+            docker tag "strata-$s:$GITHUB_SHA" "ghcr.io/$OWNER/strata-$s:$GITHUB_SHA"
+            docker push "ghcr.io/$OWNER/strata-$s:$GITHUB_SHA"
+          done
+          node scripts/ci/release.mjs lock-registry --registry "ghcr.io/$OWNER" --tag "$GITHUB_SHA" --out release/images.lock.json
+          docker logout ghcr.io
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: images-lock, path: release/images.lock.json, retention-days: 30 }
+
+  staging:
+    name: 6+7 deploy and smoke on Minikube (rollback on failure)
+    needs: push
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency: { group: strata-staging, cancel-in-progress: false }
+    permissions:
+      contents: read
+      packages: read
+    env:
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: images-lock, path: release }
+      - name: Ephemeral Minikube (profile strata, same as the lab)
+        run: |
+          curl -fsSLo minikube "https://github.com/kubernetes/minikube/releases/download/$MINIKUBE_VERSION/minikube-linux-amd64"
+          curl -fsSLo minikube.sha256 "https://github.com/kubernetes/minikube/releases/download/$MINIKUBE_VERSION/minikube-linux-amd64.sha256"
+          echo "$(cat minikube.sha256)  minikube" | sha256sum -c -
+          sudo install -m 0755 minikube /usr/local/bin/minikube && rm minikube minikube.sha256
+          minikube start -p strata --driver=docker --kubernetes-version="$KUBERNETES_VERSION" --cpus=2 --memory=4096
+          kubectl config use-context strata
+      - name: Throwaway secrets and a short-lived read-only GHCR pull credential
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          node scripts/dev-secrets.mjs
+          kubectl apply -f deploy/k8s/namespace.yaml
+          node scripts/k8s-secrets.mjs --app-only | kubectl apply -f - >/dev/null
+          kubectl -n strata create secret docker-registry ghcr-pull --docker-server=ghcr.io \
+            --docker-username="$ACTOR" --docker-password="$GHCR_TOKEN" >/dev/null
+          until kubectl -n strata get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+          kubectl -n strata patch serviceaccount default -p '{"imagePullSecrets":[{"name":"ghcr-pull"}]}'
+      - name: Candidate bundle (by digest) and the previous good bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DRILL=""; [ "$MODE" = rollback-drill ] && DRILL="--unready metadata"
+          node scripts/ci/release.mjs render --lock release/images.lock.json --out .release/candidate --label "candidate $GITHUB_SHA ($MODE)" $DRILL
+          PREV=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -n "$PREV" ]; then
+            gh release download "$PREV" -p strata-bundle.tar.gz -p SHA256SUMS -D .release/prev
+            (cd .release/prev && grep ' strata-bundle.tar.gz$' SHA256SUMS | sha256sum -c -)
+            mkdir -p .release/baseline && tar -xzf .release/prev/strata-bundle.tar.gz -C .release/baseline
+            echo "baseline: last release $PREV"
+          else
+            node scripts/ci/release.mjs render --lock release/images.lock.json --out .release/baseline --label "bootstrap baseline $GITHUB_SHA"
+            echo "baseline: no previous release, bootstrapping from this commit's digests"
+          fi
+          node scripts/ci/release.mjs check .release/baseline
+          jq -r '.images.storage.ref' .release/baseline/images.lock.json > .release/probe-image
+      - name: Deploy (6), smoke (7), rollback on failure
+        run: |
+          mkdir -p .release/work
+          STRATA_PROBE_IMAGE="$(cat .release/probe-image)" \
+            node scripts/ci/staging.mjs --baseline .release/baseline --candidate .release/candidate --work .release/work 2>&1 \
+            | tee .release/work/staging.log
+      - name: Sanitized diagnostics (no Secret objects, no environment dumps)
+        if: always()
+        run: |
+          mkdir -p .release/work
+          {
+            kubectl -n strata get deploy,statefulset,pods,endpointslices -o wide
+            kubectl -n strata get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[0].image}{"\t"}{.status.containerStatuses[0].imageID}{"\n"}{end}'
+            kubectl -n strata get events --sort-by=.lastTimestamp | tail -60
+          } > .release/work/diagnostics.txt 2>&1 || true
+          rm -f .release/work/seed-state.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging
+          retention-days: 30
+          path: |
+            .release/candidate/
+            .release/baseline/
+            .release/work/
+      - if: always()
+        run: minikube delete -p strata
+
+  tag:
+    name: 8 tag release
+    needs: staging
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: staging, path: staging }
+      - name: Refuse anything but a new semantic version on a candidate that passed
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must look like v1.2.3"; exit 1; }
+          [ "$(jq -r .result staging/work/staging-summary.json)" = CANDIDATE_PASSED ] || { echo "candidate did not pass staging"; exit 1; }
+          [ "$(jq -r .unready staging/candidate/bundle.json)" = null ] || { echo "drill bundles are never released"; exit 1; }
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>&1; then echo "tag $VERSION already exists"; exit 1; fi
+      - name: Create the tag and release with the bundle, image lock and test summary
+        run: |
+          mkdir -p out
+          tar -czf out/strata-bundle.tar.gz -C staging/candidate bundle.json images.lock.json manifests.yaml
+          cp staging/candidate/images.lock.json out/
+          {
+            echo "# Strata $VERSION"; echo; echo "Commit: $GITHUB_SHA  Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; echo
+            echo '| step | result | at (s) |'; echo '| --- | --- | --- |'
+            jq -r '.steps[] | "| \(.name) | \(if .ok then "OK" else "FAILED" end) | \(.at_s) |"' staging/work/staging-summary.json
+            echo; echo '## Images'; jq -r '.images | to_entries[] | "- \(.key): `\(.value.ref)`"' out/images.lock.json
+          } > out/test-summary.md
+          (cd out && sha256sum strata-bundle.tar.gz images.lock.json test-summary.md > SHA256SUMS)
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Strata $VERSION" \
+            --notes-file out/test-summary.md out/strata-bundle.tar.gz out/images.lock.json out/test-summary.md out/SHA256SUMS

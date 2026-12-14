@@ -6,15 +6,23 @@
 //
 //   node scripts/k8s-gate.mjs [--steps inventory,flow,restart,container-exit,persistence,readiness,scaling,storage-loss]
 //   node scripts/k8s-gate.mjs --steps monitoring   (opt-in; needs deploy/monitoring applied)
+//   node scripts/k8s-gate.mjs --steps inventory,flow,cleanup             (release smoke, CI stage 7)
+//   node scripts/k8s-gate.mjs --steps flow --state FILE                  (seed a file before a deployment)
+//   node scripts/k8s-gate.mjs --steps inventory,verify-seed --state FILE (that file is still byte-exact)
+// --state FILE keeps the seeded test account and file id between runs (a disposable test account; keep
+// the file outside Git). STRATA_PROBE_IMAGE overrides the probe pod's image (CI deploys by digest).
 //
 // Faults are limited to this lab namespace: pod deletions, scaling and one database scaled to zero,
 // each restored before the next step. Exit code 1 if any check fails.
 import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const NS = ['--context', 'strata', '-n', 'strata'];
 const DEPLOYMENTS = { auth: 7101, metadata: 7102, registry: 7104, replication: 7105 };
 const stepsArg = process.argv.indexOf('--steps');
 const STEPS = stepsArg > 0 ? process.argv[stepsArg + 1].split(',') : ['inventory', 'flow', 'restart', 'container-exit', 'persistence', 'readiness', 'scaling', 'storage-loss'];
+const stateArg = process.argv.indexOf('--state');
+const STATE = stateArg > 0 ? process.argv[stateArg + 1] : null;
 const t0 = Date.now();
 const stamp = () => `${new Date().toISOString()} (+${((Date.now() - t0) / 1000).toFixed(1)} s)`;
 const results = [];
@@ -156,8 +164,10 @@ const readyEndpoints = (svc) => kjson('get', 'endpointslices', '-l', `kubernetes
 const waitReady = (app, n, ms = 180_000) => until(`${app} ${n} Ready`, () => readyOf(app).length === n, ms, 1500);
 
 function ensureProbe() {
-  const exists = pods().some((p) => p.metadata.name === 'strata-probe');
-  if (exists) return;
+  const existing = pods().find((p) => p.metadata.name === 'strata-probe');
+  if (existing && !existing.metadata.deletionTimestamp) return;
+  // a probe from a previous run may still be terminating: wait until it is gone
+  if (existing) k('wait', '--for=delete', 'pod/strata-probe', '--timeout=90s');
   const pod = {
     apiVersion: 'v1', kind: 'Pod',
     metadata: { name: 'strata-probe', labels: { 'app.kubernetes.io/name': 'strata-probe', 'app.kubernetes.io/component': 'test-harness' } },
@@ -165,7 +175,7 @@ function ensureProbe() {
       automountServiceAccountToken: false,
       securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: 'RuntimeDefault' } },
       containers: [{
-        name: 'probe', image: 'strata/storage:dev', imagePullPolicy: 'IfNotPresent',
+        name: 'probe', image: process.env.STRATA_PROBE_IMAGE || 'strata/storage:dev', imagePullPolicy: 'IfNotPresent',
         command: ['node', '-e', 'setInterval(() => {}, 1 << 30)'],
         env: [
           { name: 'OPERATOR_TOKEN', valueFrom: { secretKeyRef: { name: 'registry-secrets', key: 'OPERATOR_TOKEN' } } },
@@ -180,8 +190,8 @@ function ensureProbe() {
   k('wait', '--for=condition=Ready', 'pod/strata-probe', '--timeout=120s');
 }
 
-// ---- shared state between steps ----
-const S = {};
+// ---- shared state between steps (and between runs with --state) ----
+const S = STATE && existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8')) : {};
 const FIXTURE_SHA = 'a0fc293c62940505f2fe3d8729d8bcda7d5e2465a54bca071f60fb48d4ed994e';
 const downloadSha = () => inPod(`
   const h = await login(INPUT.email, INPUT.password);
@@ -306,6 +316,30 @@ const STEP = {
     check(m.length === 6 && m.every((c) => c.replicas.length === 2), `6 chunks, 2 replicas each: ${m.map((c) => c.replicas.map((x) => x.slice(-1)).join('')).join(' ')}`);
     const d = downloadSha();
     check(d.status === 200 && d.sha === FIXTURE_SHA && d.header === FIXTURE_SHA, `download byte-exact: ${d.bytes} bytes, sha256 ${d.sha.slice(0, 16)}...`);
+  },
+
+  // Deletes the file from the flow step and checks that every replica is removed from the storage nodes.
+  async cleanup() {
+    const ids = S.chunks.map((c) => c.id);
+    const del = inPod(`
+      const h = await login(INPUT.email, INPUT.password);
+      const d = await j(U.metadata + '/files/' + INPUT.fileId, { method: 'DELETE', headers: h });
+      const g = await j(U.metadata + '/files/' + INPUT.fileId, { headers: h });
+      out({ del: d.status, get: g.status });`, S);
+    check([200, 202].includes(del.del) && del.get === 404, `DELETE /files/:id ${del.del}; the file then reads 404 (${del.get})`);
+    const t = Date.now();
+    await until('replicas removed from storage', () => inPod(`
+      out((await Promise.all([0, 1, 2].flatMap((i) => INPUT.ids.map((id) => fetch(U.storage(i) + '/objects/' + id, { headers: ASMETA }).then((r) => r.status))))).every((s) => s === 404));`, { ids }), 120_000, 3000);
+    check(true, `all ${ids.length * 2} replicas of the ${ids.length} chunks removed from the storage nodes (${((Date.now() - t) / 1000).toFixed(1)} s after the delete)`);
+  },
+
+  // A file seeded before a deployment (flow --state FILE) is still downloadable byte-exact.
+  async ['verify-seed']() {
+    if (!S.fileId) throw new Error('verify-seed needs --state FILE written by an earlier "flow --state FILE" run');
+    const d = downloadSha();
+    const m = manifest();
+    check(d.status === 200 && d.sha === FIXTURE_SHA && m.length === 6 && m.every((c) => c.replicas.length === 2),
+      `seeded file ${S.fileId.slice(0, 8)}... still byte-exact (sha256 ${d.sha?.slice(0, 16)}..., ${m.length} chunks x 2 replicas)`);
   },
 
   async restart() {
@@ -449,6 +483,7 @@ try {
   check(false, `step aborted: ${e.message.split('\n')[0]}`);
 } finally {
   try { k('delete', 'pod', 'strata-probe', '--wait=false'); } catch { /* best effort */ }
+  if (STATE && S.fileId) writeFileSync(STATE, JSON.stringify({ email: S.email, password: S.password, fileId: S.fileId, chunks: S.chunks }), { mode: 0o600 });
 }
 const failed = results.filter((r) => !r.ok).length;
 console.log(`\n# result ${failed ? `FAIL (${failed})` : 'PASS'}  ${results.length} checks  ${stamp()}`);
