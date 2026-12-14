@@ -156,7 +156,7 @@ function bargauge({ title, description, targets, unit = 'short', w = 8, h = 8, o
       orientation: 'horizontal',
       displayMode: 'basic',
       valueMode: 'text',
-      namePlacement: 'left',
+      namePlacement: 'top',
       showUnfilled: true,
       sizing: 'manual',
       minVizHeight: 16,
@@ -179,7 +179,9 @@ function stateTimeline({ title, description, targets, w = 12, h = 6, mappings })
     targets,
     fieldConfig: {
       defaults: {
-        color: { mode: 'thresholds' },
+        // fixed, not 'thresholds': with merged values a thresholds colour mode makes the state timeline show
+        // threshold ranges ("-∞+") instead of the value mappings below
+        color: { mode: 'fixed', fixedColor: STATUS.off },
         thresholds: thresholds([STATUS.off, null]),
         mappings,
         custom: { fillOpacity: 85, lineWidth: 0, hideFrom: { legend: false, tooltip: false, viz: false } },
@@ -288,8 +290,9 @@ timeseries({
   targets: [q(`sum by (service, code_class) (rate(strata_http_requests_total{code_class=~"4xx|5xx",${BUSINESS}}[1m]))`, '{{service}} {{code_class}}')],
   unit: 'reqps',
   overrides: [
-    ...Object.entries(SERVICE).map(([s, c]) => byRegexp(`^${s} `, color(c))),
-    byRegexp(' 4xx$', { id: 'custom.lineStyle', value: { fill: 'dash', dash: [8, 6] } }),
+    // Grafana's byRegexp must match the whole display name
+    ...Object.entries(SERVICE).map(([s, c]) => byRegexp(`${s} .*`, color(c))),
+    byRegexp('.* 4xx', { id: 'custom.lineStyle', value: { fill: 'dash', dash: [8, 6] } }),
   ],
 });
 endLine();

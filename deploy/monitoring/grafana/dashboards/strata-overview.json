@@ -1042,7 +1042,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^auth "
+              "options": "auth .*"
             },
             "properties": [
               {
@@ -1057,7 +1057,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^metadata "
+              "options": "metadata .*"
             },
             "properties": [
               {
@@ -1072,7 +1072,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^registry "
+              "options": "registry .*"
             },
             "properties": [
               {
@@ -1087,7 +1087,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^replication "
+              "options": "replication .*"
             },
             "properties": [
               {
@@ -1102,7 +1102,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^storage "
+              "options": "storage .*"
             },
             "properties": [
               {
@@ -1117,7 +1117,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": " 4xx$"
+              "options": ".* 4xx"
             },
             "properties": [
               {
@@ -1266,7 +1266,7 @@
         "orientation": "horizontal",
         "displayMode": "basic",
         "valueMode": "text",
-        "namePlacement": "left",
+        "namePlacement": "top",
         "showUnfilled": true,
         "sizing": "manual",
         "minVizHeight": 16,
@@ -1383,7 +1383,7 @@
         "orientation": "horizontal",
         "displayMode": "basic",
         "valueMode": "text",
-        "namePlacement": "left",
+        "namePlacement": "top",
         "showUnfilled": true,
         "sizing": "manual",
         "minVizHeight": 16,
@@ -1966,7 +1966,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "thresholds"
+            "mode": "fixed",
+            "fixedColor": "#2c323a"
           },
           "thresholds": {
             "mode": "absolute",
@@ -2049,7 +2050,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "thresholds"
+            "mode": "fixed",
+            "fixedColor": "#2c323a"
           },
           "thresholds": {
             "mode": "absolute",
@@ -2800,7 +2802,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "thresholds"
+            "mode": "fixed",
+            "fixedColor": "#2c323a"
           },
           "thresholds": {
             "mode": "absolute",
