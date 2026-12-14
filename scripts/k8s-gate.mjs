@@ -96,8 +96,7 @@ function loadLoop(urls, durationMs, headers = {}) {
 function inPodAsync(code, input = {}) {
   const script = `${PRELUDE}\nconst INPUT = ${JSON.stringify(input)};\n${code}`;
   return new Promise((resolve, reject) => {
-    // a capped heap makes V8 collect early instead of growing to the probe's memory limit
-    const child = spawn('kubectl', [...NS, 'exec', '-i', 'strata-probe', '--', 'node', '--expose-gc', '--max-old-space-size=64', '--input-type=module'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('kubectl', [...NS, 'exec', '-i', 'strata-probe', '--', 'node', '--input-type=module'], { stdio: ['pipe', 'pipe', 'pipe'] });
     let o = '';
     let e = '';
     child.stdout.on('data', (d) => (o += d));
@@ -126,8 +125,12 @@ const TRAFFIC = `
     while (Date.now() < end) {
       try {
         const n = 200000 + Math.floor(Math.random() * 900000); payload[0] = (payload[0] + 1) & 255;
-        const form = new FormData(); form.append('file', new Blob([payload.subarray(0, n)]), 'drill-' + w + '.bin');
-        const up = await j(U.metadata + '/files', { method: 'POST', headers: h, body: form });
+        // A Buffer multipart body, not FormData+Blob: in Node 24.19 each Blob sent with fetch stayed alive
+        // (measured ~0.57 MB retained per upload until the probe was OOMKilled); a Buffer body stays flat.
+        const B = '----strata-drill-' + w;
+        const body = Buffer.concat([Buffer.from('--' + B + '\\r\\nContent-Disposition: form-data; name="file"; filename="drill-' + w + '.bin"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n'),
+          payload.subarray(0, n), Buffer.from('\\r\\n--' + B + '--\\r\\n')]);
+        const up = await j(U.metadata + '/files', { method: 'POST', headers: { ...h, 'content-type': 'multipart/form-data; boundary=' + B }, body });
         if (up.status === 201) { c.up++; ids.push(up.body.data.file_id ?? up.body.data.id); } else c.upFail++;
         for (const id of ids.slice(-2)) {
           const r = await fetch(U.metadata + '/files/' + id + '/download', { headers: h, signal: AbortSignal.timeout(30000) });
@@ -136,7 +139,6 @@ const TRAFFIC = `
         if (Math.random() < 0.3) { await post(U.auth + '/auth/login', { email, password: 'wrong-password' }); c.bad++; }
         if (Math.random() < 0.3) { await j(U.metadata + '/files/00000000-0000-4000-8000-000000000000', { headers: h }); c.bad++; }
       } catch { c.upFail++; }
-      globalThis.gc?.(); // fetch/FormData buffers live outside the heap; collect them every round
       await new Promise((r) => setTimeout(r, 250));
     }
   };
@@ -169,7 +171,7 @@ function ensureProbe() {
           { name: 'OPERATOR_TOKEN', valueFrom: { secretKeyRef: { name: 'registry-secrets', key: 'OPERATOR_TOKEN' } } },
           { name: 'METADATA_TOKEN', valueFrom: { secretKeyRef: { name: 'metadata-secrets', key: 'STRATA_SELF_TOKEN' } } },
         ],
-        resources: { requests: { cpu: '10m', memory: '48Mi' }, limits: { cpu: '500m', memory: '256Mi' } },
+        resources: { requests: { cpu: '10m', memory: '48Mi' }, limits: { cpu: '500m', memory: '160Mi' } },
         securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } },
       }],
     },
