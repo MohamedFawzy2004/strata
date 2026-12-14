@@ -38,9 +38,11 @@ inside the owner's `DATABASE_URL`.
 # 1. cluster (lab sizing: no global WSL change)
 minikube start -p strata --driver=docker --memory=2600 --cpus=2 --disk-size=8g
 
-# 2. images (built on the host, then loaded into the cluster node)
+# 2. images (built on the host from a clean checkout, then loaded into the cluster node)
+#    REVISION labels each image with the commit it was built from (org.opencontainers.image.revision).
+rev=$(git rev-parse --short HEAD)
 for s in auth metadata registry replication storage; do
-  docker build -f deploy/docker/Dockerfile --build-arg SERVICE=$s -t strata/$s:dev .
+  docker build -f deploy/docker/Dockerfile --build-arg SERVICE=$s --build-arg REVISION=$rev -t strata/$s:dev .
 done
 minikube -p strata image load strata/auth:dev strata/metadata:dev strata/registry:dev \
   strata/replication:dev strata/storage:dev postgres:17-alpine
