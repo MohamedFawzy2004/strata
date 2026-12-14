@@ -96,12 +96,13 @@ function loadLoop(urls, durationMs, headers = {}) {
 function inPodAsync(code, input = {}) {
   const script = `${PRELUDE}\nconst INPUT = ${JSON.stringify(input)};\n${code}`;
   return new Promise((resolve, reject) => {
-    const child = spawn('kubectl', [...NS, 'exec', '-i', 'strata-probe', '--', 'node', '--input-type=module'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    // a capped heap makes V8 collect early instead of growing to the probe's memory limit
+    const child = spawn('kubectl', [...NS, 'exec', '-i', 'strata-probe', '--', 'node', '--max-old-space-size=64', '--input-type=module'], { stdio: ['pipe', 'pipe', 'pipe'] });
     let o = '';
     let e = '';
     child.stdout.on('data', (d) => (o += d));
     child.stderr.on('data', (d) => (e += d));
-    child.on('exit', (c) => (c === 0 ? resolve(JSON.parse(o)) : reject(new Error(`in-pod job exit ${c}: ${e}`))));
+    child.on('exit', (c) => (c === 0 ? resolve(JSON.parse(o)) : reject(new Error(`in-pod job exit ${c}: ${e.trim()}`))));
     child.stdin.end(script);
   });
 }
@@ -112,7 +113,7 @@ const promq = (query) => inPod(`
   out(r.body.data.result.map((x) => ({ m: x.metric, v: Number(x.value[1]) })));`, { prom: PROM, query });
 const one = (query) => promq(query)[0]?.v ?? NaN;
 
-// Real traffic for the monitoring drill: users upload and download files of 0.3-1.5 MiB, and make a few
+// Real traffic for the monitoring drill: users upload and download files of 0.2-1.1 MB, and make a few
 // requests that are expected to fail (bad login, unknown file) so 4xx is visible too.
 const TRAFFIC = `
   const end = Date.now() + INPUT.durationMs; const c = { up: 0, upFail: 0, down: 0, downFail: 0, bad: 0 };
@@ -122,12 +123,12 @@ const TRAFFIC = `
   const worker = async (w) => {
     while (Date.now() < end) {
       try {
-        const n = 300000 + Math.floor(Math.random() * 1200000); const b = Buffer.alloc(n);
+        const n = 200000 + Math.floor(Math.random() * 900000); const b = Buffer.alloc(n);
         for (let i = 0; i < n; i += 4096) b[i] = (i * 7 + w) & 255;
         const form = new FormData(); form.append('file', new Blob([b]), 'drill-' + w + '.bin');
         const up = await j(U.metadata + '/files', { method: 'POST', headers: h, body: form });
         if (up.status === 201) { c.up++; ids.push(up.body.data.file_id ?? up.body.data.id); } else c.upFail++;
-        for (const id of ids.slice(-3)) {
+        for (const id of ids.slice(-2)) {
           const r = await fetch(U.metadata + '/files/' + id + '/download', { headers: h, signal: AbortSignal.timeout(30000) });
           await r.arrayBuffer(); if (r.status === 200) c.down++; else c.downFail++;
         }
@@ -137,7 +138,7 @@ const TRAFFIC = `
       await new Promise((r) => setTimeout(r, 250));
     }
   };
-  await Promise.all([0, 1, 2].map(worker));
+  await Promise.all([0, 1].map(worker));
   out(c);`;
 
 // ---- cluster state helpers ----
@@ -166,7 +167,7 @@ function ensureProbe() {
           { name: 'OPERATOR_TOKEN', valueFrom: { secretKeyRef: { name: 'registry-secrets', key: 'OPERATOR_TOKEN' } } },
           { name: 'METADATA_TOKEN', valueFrom: { secretKeyRef: { name: 'metadata-secrets', key: 'STRATA_SELF_TOKEN' } } },
         ],
-        resources: { requests: { cpu: '10m', memory: '48Mi' }, limits: { cpu: '500m', memory: '160Mi' } },
+        resources: { requests: { cpu: '10m', memory: '48Mi' }, limits: { cpu: '500m', memory: '256Mi' } },
         securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } },
       }],
     },
@@ -195,8 +196,9 @@ const STEP = {
     const targets = one('count(up{job="strata"} == 1)');
     check(targets === 11, `Prometheus scrapes all 11 application pods (up == 1: ${targets})`);
     const tStart = Date.now();
-    const traffic = inPodAsync(TRAFFIC, { durationMs: 250_000 });
-    console.log(`  traffic started (3 workers, uploads 0.3-1.5 MiB + downloads)  ${stamp()}`);
+    // the rejection is captured now and reported as a FAIL below, never left unhandled
+    const traffic = inPodAsync(TRAFFIC, { durationMs: 250_000 }).catch((e) => ({ error: e.message.split('\n')[0] }));
+    console.log(`  traffic started (2 workers, uploads 0.2-1.1 MB + downloads)  ${stamp()}`);
     await sleep(60_000);
 
     console.log(`  chaos: storage-1 latency 400 ms, storage-0 error-rate 0.3, both ttl 45 s  ${stamp()}`);
@@ -221,6 +223,7 @@ const STEP = {
     await waitReady('storage', 3);
     await until('storage-2 UP in Prometheus', () => one('max(strata_node_up{node_id="storage-2"})') === 1, 90_000, 2000);
     const c = await traffic;
+    if (c.error) throw new Error(`traffic job failed: ${c.error}`);
     check(c.up > 0 && c.down > 0, `traffic finished: ${c.up} uploads, ${c.down} downloads, ${c.bad} intentional bad requests; ${c.upFail} upload and ${c.downFail} download failures`);
     await until('no under-replicated chunks', () => one('max(strata_under_replicated_chunks)') === 0, 120_000, 3000);
     check(true, 'under-replicated chunks back to 0 after the node returned');
