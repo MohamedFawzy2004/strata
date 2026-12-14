@@ -1,0 +1,55 @@
+# Monitoring for the LOCAL profile (scripts/dev-up.mjs [--ha]); the Kubernetes lab uses kustomization.yaml.
+# Same rules, datasource and dashboard files; only the scrape config differs (prometheus/local.yml).
+# Ports bind to loopback only: Prometheus http://127.0.0.1:19091, Grafana http://127.0.0.1:13001.
+# Start: npm run monitor:up   Stop: npm run monitor:down   (needs GRAFANA_ADMIN_PASSWORD in strata/.env)
+name: strata-monitoring
+x-hardening: &hardening
+  read_only: true
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+services:
+  prometheus:
+    <<: *hardening
+    image: prom/prometheus:v3.5.0
+    user: "65534:65534"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=3d
+      - --storage.tsdb.retention.size=700MB
+    ports: ["127.0.0.1:19091:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]   # Docker Desktop provides it; Linux engines need this line
+    volumes:
+      - ./prometheus/local.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus-data:/prometheus
+    deploy: { resources: { limits: { memory: 384m } } }
+  grafana:
+    <<: *hardening
+    image: grafana/grafana:12.1.0
+    user: "472:472"
+    depends_on: [prometheus]
+    ports: ["127.0.0.1:13001:3000"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?run scripts/dev-secrets.mjs}"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: dark
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana-dashboards/strata-overview.json
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_LOG_LEVEL: warn
+    tmpfs: ["/var/lib/grafana:uid=472,gid=472", /tmp]
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana-dashboards:ro
+    deploy: { resources: { limits: { memory: 320m } } }
+volumes:
+  prometheus-data:
