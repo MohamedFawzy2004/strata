@@ -41,27 +41,33 @@ const sources = readdirSync(join(root, 'src')).filter((f) => f.endsWith('.mmd'))
 for (const d of ['svg', 'png']) mkdirSync(join(root, d), { recursive: true });
 
 const browser = await chromium.launch({ executablePath: findChromium(), headless: true });
-const page = await browser.newPage({ viewport: { width: 1600, height: 1200 }, deviceScaleFactor: 2 });
-await page.setContent('<!doctype html><html><body style="margin:0;background:#fff"><div id="out"></div></body></html>');
-await page.addScriptTag({ path: mermaidJs });
-await page.evaluate(() => {
-  // @ts-ignore mermaid is a page global
-  mermaid.initialize({
-    startOnLoad: false,
-    theme: 'neutral',
-    securityLevel: 'loose',
-    fontFamily: 'Arial, Helvetica, sans-serif',
-    htmlLabels: false,
-    flowchart: { htmlLabels: false, curve: 'basis', padding: 12 },
-    sequence: { mirrorActors: false, showSequenceNumbers: false, wrap: true },
-    er: { layoutDirection: 'TB' },
+async function freshPage() {
+  // One page per diagram: Mermaid keeps render state between calls, which changed ids and layout.
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1200 }, deviceScaleFactor: 2 });
+  await page.setContent('<!doctype html><html><body style="margin:0;background:#fff"><div id="out"></div></body></html>');
+  await page.addScriptTag({ path: mermaidJs });
+  await page.evaluate(() => {
+    // @ts-ignore mermaid is a page global
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: 'neutral',
+      securityLevel: 'loose',
+      handDrawnSeed: 1, // fixed seed: shape paths are otherwise randomized on every render
+      fontFamily: 'Arial, Helvetica, sans-serif',
+      htmlLabels: false,
+      flowchart: { htmlLabels: false, curve: 'basis', padding: 12 },
+      sequence: { mirrorActors: false, showSequenceNumbers: false, wrap: true },
+      er: { layoutDirection: 'TB' },
+    });
   });
-});
+  return page;
+}
 
 let failed = 0;
 for (const file of sources) {
   const name = file.replace(/\.mmd$/, '');
   const text = readFileSync(join(root, 'src', file), 'utf8');
+  const page = await freshPage();
   try {
     const svg = await page.evaluate(async ({ id, text }) => {
       // @ts-ignore mermaid is a page global
@@ -74,6 +80,7 @@ for (const file of sources) {
     const box = await el.boundingBox();
     await page.setViewportSize({ width: Math.max(800, Math.ceil(box.width) + 40), height: Math.max(600, Math.ceil(box.height) + 40) });
     await el.screenshot({ path: join(root, 'png', `${name}.png`), omitBackground: false });
+    await page.close();
     console.log(`ok   ${name}  ${Math.round(box.width)}x${Math.round(box.height)} px`);
   } catch (err) {
     failed++;
