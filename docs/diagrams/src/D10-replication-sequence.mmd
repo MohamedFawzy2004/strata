@@ -1,0 +1,43 @@
+---
+title: "D10 Replication: NodeDown repair with conditional commit"
+---
+sequenceDiagram
+  autonumber
+  participant G as Registry
+  participant R as Replication pod
+  participant RDB as replication-db (private)
+  participant M as Metadata
+  participant Src as Source node (healthy holder)
+  participant T as Target node (non-holder)
+  G-)R: POST /replication/node-down {event_id, node_id storage-1, failure_epoch}
+  R->>RDB: INSERT node_down_inbox ON CONFLICT (event_id) DO NOTHING
+  R-->>G: 202 {duplicate}
+  loop fan-out, 100 chunks per page
+    R->>M: GET /internal/chunks?node_id=storage-1&after_id=cursor (extension X01, reverse lookup)
+    M-->>R: items + through_id + next_cursor
+    R->>RDB: INSERT replication_tasks (one active task per chunk), advance cursor
+  end
+  R->>RDB: claim due tasks: RUNNING, claim_token, 30 s lease (FOR UPDATE SKIP LOCKED)
+  R->>M: GET /chunks/{id}/replicas
+  M-->>R: {hash, size, version v, replicas}
+  R->>Src: GET /objects/{id}
+  alt bytes match size and sha256
+    Src-->>R: 200 bytes (verified source)
+  else no holder returns valid bytes
+    R->>RDB: RETRY_WAIT (jittered backoff) or FAILED after max attempts: NO_VALID_SOURCE
+  end
+  R->>T: PUT /objects/{id} (x-chunk-sha256)
+  T-->>R: 201
+  R->>T: GET /objects/{id} (read-back digest check)
+  R->>RDB: still RUNNING with my claim_token? (lease fence)
+  R->>M: PUT /chunks/{id}/replicas {expected_version v, replicas, hash}
+  alt version still v and no cleanup claim on the target
+    M-->>R: 200 (version v+1)
+    R->>RDB: SUCCEEDED (source, target)
+  else 409 STALE_VERSION
+    M-->>R: 409 STALE_VERSION
+    R->>M: re-read replicas once and re-plan
+  else 409 CLEANUP_IN_PROGRESS or FILE_NOT_AVAILABLE
+    M-->>R: 409 (late copy is queued for cleanup, never resurrected)
+    R->>RDB: RETRY_WAIT or CANCELLED
+  end

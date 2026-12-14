@@ -1,0 +1,51 @@
+---
+title: "D07 Metadata: upload and ordered download"
+---
+sequenceDiagram
+  autonumber
+  actor C as Client
+  participant M as Metadata (2 pods)
+  participant MDB as metadata-db (private)
+  participant A as Auth
+  participant R as Replication
+  participant G as Registry
+  participant S as Storage nodes (storage-0..2)
+  C->>M: POST /files multipart (Idempotency-Key, X-Content-SHA256 optional)
+  M->>A: GET /auth/verify
+  A-->>M: 200 {user_id}
+  M->>MDB: INSERT files (status UPLOADING)
+  loop each 1 MiB chunk, in order (one chunk buffered at a time)
+    M->>MDB: INSERT chunks (chunk_no, sha256, size)
+    M->>R: POST /replication/plan {chunk_id, size}
+    R->>G: GET /nodes?status=ALL (filtered to UP)
+    R-->>M: target_nodes (2 distinct UP nodes)
+    M->>MDB: UPDATE chunks SET planned_nodes
+    par write to both targets
+      M->>S: PUT /objects/{chunk_id} (x-chunk-sha256) to node a
+      S-->>M: 201 {hash, size}
+    and
+      M->>S: PUT /objects/{chunk_id} to node b
+      S-->>M: 201 {hash, size}
+    end
+    M->>MDB: INSERT chunk_locations (one row per verified receipt)
+  end
+  alt every chunk has RF verified copies and the declared X-Content-SHA256 (if sent) matches
+    M->>MDB: UPDATE files SET status AVAILABLE, size, file_hash (one transaction)
+    M-->>C: 201 {file_id, chunks, status AVAILABLE}
+  else fewer than RF receipts, or hash mismatch
+    M->>MDB: status FAILED, cleanup_queue rows for planned nodes
+    M-->>C: 503 REPLICATION_INCOMPLETE or 422 CONTENT_HASH_MISMATCH
+  end
+  C->>M: GET /files/{id}/download
+  M->>MDB: manifest: chunks ORDER BY chunk_no with replica node ids
+  loop each chunk in order
+    M->>S: GET /objects/{chunk_id} from an UP replica (lowest ordinal first)
+    alt bytes match length and sha256
+      S-->>M: 200 bytes
+    else timeout, error or digest mismatch
+      M->>S: GET from the next replica (fallback counter incremented)
+      M-)R: POST /integrity/check for this file (only on a bad copy)
+    end
+    M-->>C: stream chunk bytes
+  end
+  Note over M,C: No readable replica for chunk 0 -> 503 NO_READABLE_REPLICA before headers. For a later chunk the stream is aborted, so the body is shorter than Content-Length and fails X-Content-SHA256.

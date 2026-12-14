@@ -1,0 +1,37 @@
+---
+title: "D08 Storage: register, heartbeat, atomic PUT, recovery"
+---
+sequenceDiagram
+  autonumber
+  participant S as Storage pod storage-N
+  participant V as PVC (objects/, tmp/, catalog.sqlite)
+  participant G as Registry
+  participant M as Metadata or Replication
+  Note over S,V: Startup: reconcile before serving
+  S->>V: delete tmp/*.part (interrupted writes)
+  S->>V: drop catalog rows whose file is missing, adopt files without a row (sha256 recomputed)
+  S->>G: POST /nodes/register {node_id, boot_id (new UUID), base_url}
+  G-->>S: 200 {epoch, heartbeat_seconds 5, node_down_seconds 15}
+  loop every 5 s
+    S->>G: POST /nodes/{id}/heartbeat {epoch, seq+1, boot_id, used_bytes}
+    alt current epoch, same boot, increasing seq, status UP
+      G-->>S: 200 (last_seen advanced)
+    else fenced or already DOWN
+      G-->>S: 409 STALE_EPOCH, STALE_SEQUENCE or NODE_DOWN
+      S->>G: POST /nodes/register (new epoch on the next tick)
+    end
+  end
+  M->>S: PUT /objects/{chunk_id} (x-chunk-sha256, octet-stream)
+  S->>S: per-chunk lock
+  alt id already stored with the same hash
+    S-->>M: 200 existing receipt (idempotent)
+  else id stored with different bytes
+    S-->>M: 409 CHUNK_CONFLICT
+  else new object
+    S->>V: write tmp/{id}.{uuid}.part, fsync
+    S->>S: verify sha256 of the bytes
+    S->>V: rename into objects/NN/{id}.chunk
+    S->>V: INSERT objects row (WAL, synchronous FULL)
+    S-->>M: 201 {hash, size} + x-node-id
+  end
+  Note over S,V: Crash between rename and INSERT: the next startup adopts the file (step 2), so the copy is not lost and not double-counted.

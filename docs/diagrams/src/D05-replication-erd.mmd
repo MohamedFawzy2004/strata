@@ -1,0 +1,42 @@
+---
+title: "D05 Replication ERD (replication-db, private to Replication)"
+---
+erDiagram
+  node_down_inbox ||..o{ replication_tasks : "fans out to (event_id, no FK)"
+  replication_policies {
+    smallint id PK "singleton: id = 1"
+    smallint default_factor "1..3, synced from ConfigMap"
+    timestamptz updated_at
+  }
+  node_down_inbox {
+    uuid event_id PK "dedup: duplicate POST -> 202 duplicate=true"
+    text node_id
+    bigint failure_epoch
+    bigint cursor_id "last chunk id fanned out"
+    bigint high_water_id "scan bound fixed at first page"
+    text status "SCANNING | DONE"
+    timestamptz received_at
+  }
+  replication_tasks {
+    bigint id PK
+    bigint chunk_id "unique while PENDING, RUNNING or RETRY_WAIT"
+    text source_node "verified source used"
+    text target_node "distinct healthy non-holder"
+    text failed_node
+    text status "PENDING | RUNNING | RETRY_WAIT | SUCCEEDED | FAILED | CANCELLED"
+    integer attempts "bounded; jittered backoff"
+    text cause "NODE_DOWN | INTEGRITY | SWEEP"
+    uuid event_id
+    uuid claim_token "lease fence for the commit"
+    timestamptz lease_until "30 s; expired leases re-claimed"
+    timestamptz next_run_at "index (status, next_run_at)"
+  }
+  integrity_scans {
+    uuid id PK
+    bigint file_id "null = whole store"
+    text status "RUNNING | DONE | FAILED"
+    bigint cursor_id "leased pages"
+    integer checked "plus healthy, corrupt, missing, unreachable, unknown"
+    uuid claim_token
+    timestamptz lease_until
+  }

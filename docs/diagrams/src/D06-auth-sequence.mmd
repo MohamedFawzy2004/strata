@@ -1,0 +1,43 @@
+---
+title: "D06 Auth: register, login, verify, refresh reuse"
+---
+sequenceDiagram
+  autonumber
+  actor C as Client
+  participant A as Auth (2 pods)
+  participant ADB as auth-db (private)
+  participant M as Metadata
+  Note over C,M: Solid arrows = synchronous REST/JSON. Every response carries x-request-id.
+  C->>A: POST /auth/register {name, email, password}
+  A->>A: argon2id hash (bounded by a hash gate)
+  A->>ADB: INSERT users, INSERT refresh_tokens (sha256 of token, new family_id)
+  alt email already registered (unique email)
+    A-->>C: 409 EMAIL_TAKEN
+  else created
+    A-->>C: 201 {access_token (HS256 JWT, 900 s), refresh_token (single use)}
+  end
+  C->>A: POST /auth/login {email, password}
+  A->>ADB: reserve a login attempt for sha256(email) (row lock)
+  alt 5 failures inside the 900 s window
+    A-->>C: 429 TOO_MANY_ATTEMPTS
+  else allowed
+    A->>ADB: SELECT password_hash (dummy hash if the user is unknown)
+    A-->>C: 200 token pair, or 401 UNAUTHORIZED (same message for unknown email and wrong password)
+  end
+  C->>M: GET /files  (Authorization: Bearer access_token)
+  M->>A: GET /auth/verify (timeout 2 s, result cached by token digest)
+  alt signature, issuer, audience and expiry valid
+    A-->>M: 200 {user_id, role, exp}
+    M-->>C: 200 file list for that owner
+  else invalid or expired
+    A-->>M: 401
+    M-->>C: 401 UNAUTHORIZED
+  end
+  C->>A: POST /auth/refresh {refresh_token R1}
+  A->>ADB: SELECT ... WHERE token_hash = sha256(R1) FOR UPDATE
+  A->>ADB: revoke R1, issue R2 in the same family
+  A-->>C: 200 new pair (R2)
+  Note over C,A: Error path: R1 is presented again (stolen or replayed)
+  C->>A: POST /auth/refresh {refresh_token R1}
+  A->>ADB: R1 already revoked -> revoke every token in its family (R2 too)
+  A-->>C: 401 REFRESH_REUSED

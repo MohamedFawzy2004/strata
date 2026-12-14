@@ -1,0 +1,13 @@
+{
+  "name": "strata-diagrams",
+  "private": true,
+  "description": "Local renderer for docs/diagrams (Mermaid sources -> SVG + PNG). Kept out of the service workspaces so `npm ci` stays small.",
+  "type": "module",
+  "scripts": {
+    "render": "node render.mjs"
+  },
+  "devDependencies": {
+    "mermaid": "12.4.1",
+    "playwright-core": "1.66.0"
+  }
+}

@@ -1,0 +1,18 @@
+---
+title: "D03 Storage ERD (catalog.sqlite on each storage pod's own PVC; no relationship between the two tables)"
+---
+erDiagram
+  objects {
+    text chunk_id PK "decimal id from Metadata, <= 16 digits"
+    text path UK "objects/NN/chunk_id.chunk on this pod's volume"
+    integer size ">= 0"
+    text hash "sha256 hex, recomputed on adopt"
+    text created_at
+  }
+  chaos_rules {
+    integer id PK
+    text type UK "latency | error_rate"
+    real value ">= 0"
+    integer enabled "0 | 1"
+    text expires_at "TTL <= 120 s; expired rules ignored"
+  }

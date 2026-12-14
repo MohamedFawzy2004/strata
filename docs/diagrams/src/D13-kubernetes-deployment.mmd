@@ -1,0 +1,46 @@
+---
+title: "D13 Kubernetes deployment (Minikube profile strata, one node)"
+config:
+  flowchart:
+    wrappingWidth: 320
+---
+flowchart TB
+  subgraph NODE[Minikube node: docker driver, 2 CPU, 2600 MB]
+    subgraph NS[namespace strata]
+      subgraph DEP[Deployments, ClusterIP Services]
+        AU["Deployment auth x2 | Service auth :7101"]
+        ME["Deployment metadata x2 | Service metadata :7102"]
+        RG["Deployment registry x2 | Service registry :7104"]
+        RP["Deployment replication x2 | Service replication :7105"]
+      end
+      subgraph STS[StatefulSet storage x3, headless Service storage :7103]
+        P0["storage-0"] --- V0[("PVC data-storage-0 512Mi")]
+        P1["storage-1"] --- V1[("PVC data-storage-1 512Mi")]
+        P2["storage-2"] --- V2[("PVC data-storage-2 512Mi")]
+      end
+      subgraph DBS[Private databases: StatefulSet x1 + headless Service :5432 each]
+        D1[("auth-db + PVC 256Mi")]
+        D2[("metadata-db + PVC 256Mi")]
+        D3[("registry-db + PVC 256Mi")]
+        D4[("replication-db + PVC 256Mi")]
+      end
+      CM["ConfigMaps: auth-config, metadata-config, registry-config, replication-config, storage-config"]
+      SEC["Secrets (created by scripts/k8s-secrets.mjs, never in Git): *-secrets, *-db"]
+    end
+    subgraph MNS[namespace strata-monitoring]
+      PR["Prometheus x1 + PVC prometheus-data, ServiceAccount with read-only pod discovery Role in strata"]
+      GR["Grafana x1, provisioned datasource + dashboard ConfigMaps, Secret grafana-admin"]
+    end
+  end
+  AU --- D1
+  ME --- D2
+  RG --- D3
+  RP --- D4
+  CM -.-> DEP
+  CM -.-> STS
+  SEC -.-> DEP
+  SEC -.-> DBS
+  PR -. "scrape /metrics" .-> DEP
+  PR -. "scrape /metrics" .-> STS
+  GR --> PR
+  OP([Operator laptop]) -. "kubectl port-forward only: no NodePort, LoadBalancer or Ingress" .-> GR

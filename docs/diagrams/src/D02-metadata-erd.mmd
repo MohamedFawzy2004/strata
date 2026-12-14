@@ -1,0 +1,47 @@
+---
+title: "D02 Metadata ERD (metadata-db, private to Metadata)"
+---
+erDiagram
+  files ||--o{ chunks : "split into (ON DELETE CASCADE)"
+  chunks ||--o{ chunk_locations : "verified on (ON DELETE CASCADE)"
+  chunks ||..o{ cleanup_queue : "logical ref only (no FK)"
+  files {
+    bigint id PK "identity"
+    bigint owner_id "user id from Auth (no cross-DB FK)"
+    text filename "1..255 chars"
+    bigint size ">= 0"
+    text status "UPLOADING | AVAILABLE | FAILED | DELETING | DELETED (tombstone)"
+    text file_hash "sha256 hex, set when AVAILABLE"
+    smallint expected_rf "1..3"
+    text idempotency_key "UK (owner_id, key) where not null"
+    timestamptz created_at
+    timestamptz updated_at "index (status, updated_at)"
+  }
+  chunks {
+    bigint id PK "identity = storage object id"
+    bigint file_id FK
+    integer chunk_no "UK (file_id, chunk_no)"
+    text hash "sha256 hex"
+    integer size "1..1048576"
+    integer version "optimistic concurrency for replica sets"
+    text_array planned_nodes "placement intent, cleaned on failure"
+  }
+  chunk_locations {
+    bigint id PK
+    bigint chunk_id FK
+    text node_id "storage-N; UK (chunk_id, node_id)"
+    text state "VERIFIED only"
+    timestamptz verified_at
+  }
+  cleanup_queue {
+    bigint id PK
+    bigint chunk_id "kept after the chunk is gone"
+    text node_id "UK (chunk_id, node_id, reason)"
+    text reason "FILE_DELETED | UPLOAD_FAILED | REPLACED"
+    text status "PENDING | CLAIMED | DONE"
+    uuid claim_token "set iff CLAIMED (check constraint)"
+    timestamptz claim_until "lease; expired claims retried"
+    integer attempts
+    timestamptz next_run_at "index (status, next_run_at)"
+    text last_error
+  }

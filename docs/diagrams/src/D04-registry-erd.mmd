@@ -1,0 +1,31 @@
+---
+title: "D04 Registry ERD (registry-db, private to Registry)"
+---
+erDiagram
+  nodes ||--o{ node_events_outbox : "one NodeDown event per failure epoch"
+  nodes {
+    text id PK "storage-N (StatefulSet ordinal)"
+    text name UK
+    text base_url UK
+    timestamptz last_seen "index (status, last_seen)"
+    text status "UP | DOWN"
+    timestamptz status_changed_at
+    bigint used_bytes
+    uuid boot_id "fences heartbeats from an older boot"
+    bigint epoch "incremented on every register"
+    bigint seq "heartbeat sequence; must increase"
+    bigint failure_epoch "incremented on every UP -> DOWN"
+    timestamptz registered_at
+  }
+  node_events_outbox {
+    bigint id PK
+    uuid event_id UK "dedup key sent to Replication"
+    text node_id FK
+    bigint failure_epoch "UK (node_id, failure_epoch)"
+    text status "PENDING | DELIVERED"
+    integer attempts
+    timestamptz next_attempt_at "backoff 2^n s, max 30 s"
+    timestamptz lease_until "10 s claim, SKIP LOCKED"
+    text last_error
+    timestamptz delivered_at
+  }

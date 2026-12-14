@@ -1,0 +1,27 @@
+---
+title: "D01 Auth ERD (auth-db, private to Auth)"
+---
+erDiagram
+  users ||--o{ refresh_tokens : "owns (ON DELETE CASCADE)"
+  users {
+    bigint id PK "identity"
+    text name "1..100 chars"
+    text email UK "lower-case, 3..254"
+    text password_hash "argon2id PHC string"
+    text role "user | admin"
+    timestamptz created_at
+  }
+  refresh_tokens {
+    bigint id PK "identity"
+    bigint user_id FK "indexed"
+    text token_hash UK "sha256 hex; raw token never stored"
+    uuid family_id "indexed; reuse revokes the family"
+    timestamptz expires_at "indexed; purged 1 day after expiry"
+    timestamptz revoked_at "null = usable (single use)"
+    timestamptz created_at
+  }
+  login_attempts {
+    text key_hash PK "sha256 of the normalized email"
+    integer failures ">= 0; 5 per window -> 429"
+    timestamptz window_start "indexed; 900 s window"
+  }

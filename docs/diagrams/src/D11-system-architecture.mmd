@@ -1,0 +1,54 @@
+---
+title: "D11 Event-driven system architecture (five owners, REST only)"
+config:
+  flowchart:
+    wrappingWidth: 360
+    nodeSpacing: 40
+    rankSpacing: 70
+  themeVariables:
+    fontSize: 18px
+---
+flowchart TB
+  C([Client: curl, tests, demo])
+  subgraph AUTHB[Auth owner]
+    AUTH[Auth API x2] --- ADB[(auth-db)]
+  end
+  subgraph METAB[Metadata owner]
+    META[Metadata API x2] --- MDB[(metadata-db)]
+  end
+  subgraph REPB[Replication owner]
+    REP[Replication API x2] --- RDB[(replication-db)]
+  end
+  subgraph REGB[Node Registry owner]
+    REG[Registry API x2] --- GDB[(registry-db)]
+  end
+  subgraph STOB[Storage owner]
+    STO[storage-0, storage-1, storage-2: StatefulSet ordinals] --- SV[(own PVC per pod: chunk files + SQLite catalog)]
+  end
+  subgraph MON[Monitoring]
+    PROM[Prometheus] --- GRAF[Grafana]
+  end
+  C -->|register, login, refresh| AUTH
+  C -->|upload, list, manifest, download, delete| META
+  META -->|GET /auth/verify| AUTH
+  META -->|POST /replication/plan, /integrity/check| REP
+  META -->|GET /nodes| REG
+  META -->|PUT, GET, DELETE /objects/id| STO
+  STO -->|register + heartbeat every 5 s| REG
+  REG -. "async NodeDown event: POST /replication/node-down (outbox, at least once, deduplicated)" .-> REP
+  REP -->|GET, PUT /chunks/id/replicas and GET /internal/chunks X01| META
+  REP -->|GET /nodes| REG
+  REP -->|verify source, copy, read back| STO
+  PROM -. "scrape /metrics of all 11 app pods" .-> STO
+  R1["[R1] GFS, Ghemawat, Gobioff and Leung, SOSP 2003 (link): metadata kept apart from chunk storage, fixed-size chunks with replicas. Borrowed by Metadata + Storage."]
+  R2["[R2] Apache HDFS Architecture (link): DataNode heartbeats mark dead nodes and trigger re-replication of under-replicated blocks. Borrowed by Registry + Replication."]
+  R3["Strata differs: bytes pass through Metadata, five REST services, no GFS leases and no HDFS protocol."]
+  R1 -.- META
+  R2 -.- REG
+  click R1 "https://research.google/pubs/the-google-file-system/" "R1 The Google File System"
+  click R2 "https://hadoop.apache.org/docs/stable/hadoop-project-dist/hadoop-hdfs/HdfsDesign.html" "R2 HDFS Architecture"
+  subgraph LEG[Legend]
+    L1[A] -->|synchronous REST/JSON| L2[B]
+    L3[A] -. "asynchronous REST event or telemetry" .-> L4[B]
+    L5[service] --- L6[(private persistence)]
+  end

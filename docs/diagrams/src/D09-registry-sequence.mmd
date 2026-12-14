@@ -1,0 +1,34 @@
+---
+title: "D09 Registry: heartbeat, single DOWN, NodeDown delivery"
+---
+sequenceDiagram
+  autonumber
+  participant S as storage-1
+  participant G1 as Registry pod 1
+  participant G2 as Registry pod 2
+  participant GDB as registry-db (private)
+  participant R as Replication
+  S->>G1: POST /nodes/storage-1/heartbeat {epoch, seq, boot_id}
+  G1->>GDB: UPDATE nodes SET last_seen = now() WHERE epoch, boot_id match AND seq < new seq AND UP
+  G1-->>S: 200
+  Note over S: storage-1 stops (pod deleted, node lost)
+  Note over GDB: last_seen is not advanced by stale, duplicate or old-boot heartbeats
+  par both pods sweep every second
+    G1->>GDB: UPDATE nodes SET status DOWN, failure_epoch + 1 WHERE UP AND last_seen older than 15 s RETURNING
+  and
+    G2->>GDB: same UPDATE (row lock)
+  end
+  GDB-->>G1: 1 row (storage-1, failure_epoch 9)
+  GDB-->>G2: 0 rows (already DOWN): no second transition
+  G1->>GDB: INSERT node_events_outbox (event_id, node_id, failure_epoch) ON CONFLICT DO NOTHING
+  loop outbox worker (any pod, FOR UPDATE SKIP LOCKED, 10 s lease)
+    G2->>GDB: claim due PENDING events
+    G2-)R: POST /replication/node-down {event_id, node_id, failure_epoch}
+    alt Replication answers 202 (new or duplicate)
+      R-->>G2: 202 {duplicate: false or true}
+      G2->>GDB: status DELIVERED
+    else timeout or 5xx
+      G2->>GDB: attempts + 1, next_attempt_at = now() + min(30, 2^n) s
+    end
+  end
+  Note over G2,R: Dashed arrow = asynchronous NodeDown event over HTTP. At least once, Replication deduplicates by event_id.

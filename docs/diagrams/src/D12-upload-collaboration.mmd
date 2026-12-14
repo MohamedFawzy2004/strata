@@ -1,0 +1,20 @@
+---
+title: "D12 Upload collaboration (communication notation, one 1-chunk file, RF 2)"
+---
+flowchart LR
+  client["c : Client"]
+  meta["m1 : Metadata pod"]
+  auth["a : Auth pod"]
+  mdb[("metadata-db")]
+  rep["r : Replication pod"]
+  reg["g : Registry pod"]
+  sa["storage-0 : Storage (target 1)"]
+  sb["storage-2 : Storage (target 2)"]
+  client ---|"1: POST /files (multipart) → | 9: 201 {file_id, AVAILABLE} ←"| meta
+  meta ---|"2: GET /auth/verify → | 2.1: 200 {user_id} ←"| auth
+  meta ---|"3: INSERT files UPLOADING, INSERT chunks → | 5: UPDATE planned_nodes → | 8: INSERT 2 chunk_locations + UPDATE files AVAILABLE (commit) →"| mdb
+  meta ---|"4: POST /replication/plan → | 4.2: target_nodes [storage-0, storage-2] ←"| rep
+  rep ---|"4.1: GET /nodes → UP list ←"| reg
+  meta ---|"6: GET /nodes (base URLs) →"| reg
+  meta ---|"7a: PUT /objects/id (sha256) → | 7a.1: 201 receipt + x-node-id ←"| sa
+  meta ---|"7b: PUT /objects/id (sha256) → | 7b.1: 201 receipt + x-node-id ←"| sb
