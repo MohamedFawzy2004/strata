@@ -97,7 +97,7 @@ function inPodAsync(code, input = {}) {
   const script = `${PRELUDE}\nconst INPUT = ${JSON.stringify(input)};\n${code}`;
   return new Promise((resolve, reject) => {
     // a capped heap makes V8 collect early instead of growing to the probe's memory limit
-    const child = spawn('kubectl', [...NS, 'exec', '-i', 'strata-probe', '--', 'node', '--max-old-space-size=64', '--input-type=module'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('kubectl', [...NS, 'exec', '-i', 'strata-probe', '--', 'node', '--expose-gc', '--max-old-space-size=64', '--input-type=module'], { stdio: ['pipe', 'pipe', 'pipe'] });
     let o = '';
     let e = '';
     child.stdout.on('data', (d) => (o += d));
@@ -121,11 +121,12 @@ const TRAFFIC = `
   await post(U.auth + '/auth/register', { name: 'monitoring drill', email, password });
   const h = await login(email, password); const ids = [];
   const worker = async (w) => {
+    const payload = Buffer.alloc(1100000); // one buffer per worker; each upload sends a prefix of it
+    for (let i = 0; i < payload.length; i += 4096) payload[i] = (i * 7 + w) & 255;
     while (Date.now() < end) {
       try {
-        const n = 200000 + Math.floor(Math.random() * 900000); const b = Buffer.alloc(n);
-        for (let i = 0; i < n; i += 4096) b[i] = (i * 7 + w) & 255;
-        const form = new FormData(); form.append('file', new Blob([b]), 'drill-' + w + '.bin');
+        const n = 200000 + Math.floor(Math.random() * 900000); payload[0] = (payload[0] + 1) & 255;
+        const form = new FormData(); form.append('file', new Blob([payload.subarray(0, n)]), 'drill-' + w + '.bin');
         const up = await j(U.metadata + '/files', { method: 'POST', headers: h, body: form });
         if (up.status === 201) { c.up++; ids.push(up.body.data.file_id ?? up.body.data.id); } else c.upFail++;
         for (const id of ids.slice(-2)) {
@@ -135,6 +136,7 @@ const TRAFFIC = `
         if (Math.random() < 0.3) { await post(U.auth + '/auth/login', { email, password: 'wrong-password' }); c.bad++; }
         if (Math.random() < 0.3) { await j(U.metadata + '/files/00000000-0000-4000-8000-000000000000', { headers: h }); c.bad++; }
       } catch { c.upFail++; }
+      globalThis.gc?.(); // fetch/FormData buffers live outside the heap; collect them every round
       await new Promise((r) => setTimeout(r, 250));
     }
   };
@@ -196,60 +198,70 @@ const STEP = {
     const targets = one('count(up{job="strata"} == 1)');
     check(targets === 11, `Prometheus scrapes all 11 application pods (up == 1: ${targets})`);
     const tStart = Date.now();
-    // the rejection is captured now and reported as a FAIL below, never left unhandled
-    const traffic = inPodAsync(TRAFFIC, { durationMs: 250_000 }).catch((e) => ({ error: e.message.split('\n')[0] }));
-    console.log(`  traffic started (2 workers, uploads 0.2-1.1 MB + downloads)  ${stamp()}`);
-    await sleep(60_000);
+    try {
+      // the rejection is captured now and reported as a FAIL below, never left unhandled
+      const traffic = inPodAsync(TRAFFIC, { durationMs: 250_000 }).catch((e) => ({ error: e.message.split('\n')[0] }));
+      console.log(`  traffic started (2 workers, uploads 0.2-1.1 MB + downloads)  ${stamp()}`);
+      await sleep(60_000);
 
-    console.log(`  chaos: storage-1 latency 400 ms, storage-0 error-rate 0.3, both ttl 45 s  ${stamp()}`);
-    const ch = inPod(`
-      const a = await post(U.storage(1) + '/chaos/latency', { ms: 400, ttl_s: 45 }, OP);
-      const b = await post(U.storage(0) + '/chaos/error-rate', { probability: 0.3, ttl_s: 45 }, OP);
-      out([a.status, b.status]);`);
-    check(ch.every((x) => x === 200 || x === 201), `chaos rules accepted with the operator token (${ch.join('/')})`);
-    await sleep(15_000);
-    const active = promq('max by (node_id, mode) (strata_chaos_active) == 1').map((r) => `${r.m.node_id}:${r.m.mode}`).sort();
-    check(active.join(',') === 'storage-0:error_rate,storage-1:latency', `Prometheus sees the active rules: ${active.join(', ') || 'none'}`);
-    await sleep(40_000);
-    const reset = inPod(`out(await Promise.all([0, 1, 2].map(async (i) => (await j(U.storage(i) + '/chaos', { method: 'DELETE', headers: OP })).status)));`);
-    console.log(`  chaos reset on all nodes (${reset.join('/')})  ${stamp()}`);
+      console.log(`  chaos: storage-1 latency 400 ms, storage-0 error-rate 0.3, both ttl 45 s  ${stamp()}`);
+      const ch = inPod(`
+        const a = await post(U.storage(1) + '/chaos/latency', { ms: 400, ttl_s: 45 }, OP);
+        const b = await post(U.storage(0) + '/chaos/error-rate', { probability: 0.3, ttl_s: 45 }, OP);
+        out([a.status, b.status]);`);
+      check(ch.every((x) => x === 200 || x === 201), `chaos rules accepted with the operator token (${ch.join('/')})`);
+      await sleep(15_000);
+      const active = promq('max by (node_id, mode) (strata_chaos_active) == 1').map((r) => `${r.m.node_id}:${r.m.mode}`).sort();
+      check(active.join(',') === 'storage-0:error_rate,storage-1:latency', `Prometheus sees the active rules: ${active.join(', ') || 'none'}`);
+      await sleep(40_000);
+      const reset = inPod(`out(await Promise.all([0, 1, 2].map(async (i) => (await j(U.storage(i) + '/chaos', { method: 'DELETE', headers: OP })).status)));`);
+      console.log(`  chaos reset on all nodes (${reset.join('/')})  ${stamp()}`);
 
-    console.log(`  node loss: storage scaled 3 -> 2 (storage-2 absent)  ${stamp()}`);
-    k('scale', 'statefulset', 'storage', '--replicas=2');
-    await until('storage-2 DOWN in Prometheus', () => one('max(strata_node_up{node_id="storage-2"})') === 0, 60_000, 2000);
-    check(true, `Prometheus shows storage-2 DOWN ${((Date.now() - tStart) / 1000).toFixed(0)} s into the drill`);
-    await sleep(45_000);
-    k('scale', 'statefulset', 'storage', '--replicas=3');
-    await waitReady('storage', 3);
-    await until('storage-2 UP in Prometheus', () => one('max(strata_node_up{node_id="storage-2"})') === 1, 90_000, 2000);
-    const c = await traffic;
-    if (c.error) throw new Error(`traffic job failed: ${c.error}`);
-    check(c.up > 0 && c.down > 0, `traffic finished: ${c.up} uploads, ${c.down} downloads, ${c.bad} intentional bad requests; ${c.upFail} upload and ${c.downFail} download failures`);
-    await until('no under-replicated chunks', () => one('max(strata_under_replicated_chunks)') === 0, 120_000, 3000);
-    check(true, 'under-replicated chunks back to 0 after the node returned');
+      console.log(`  node loss: storage scaled 3 -> 2 (storage-2 absent)  ${stamp()}`);
+      k('scale', 'statefulset', 'storage', '--replicas=2');
+      await until('storage-2 DOWN in Prometheus', () => one('max(strata_node_up{node_id="storage-2"})') === 0, 60_000, 2000);
+      check(true, `Prometheus shows storage-2 DOWN ${((Date.now() - tStart) / 1000).toFixed(0)} s into the drill`);
+      await sleep(45_000);
+      k('scale', 'statefulset', 'storage', '--replicas=3');
+      await waitReady('storage', 3);
+      await until('storage-2 UP in Prometheus', () => one('max(strata_node_up{node_id="storage-2"})') === 1, 90_000, 2000);
+      const c = await traffic;
+      if (c.error) throw new Error(`traffic job failed: ${c.error}`);
+      check(c.up > 0 && c.down > 0, `traffic finished: ${c.up} uploads, ${c.down} downloads, ${c.bad} intentional bad requests; ${c.upFail} upload and ${c.downFail} download failures`);
+      await until('no under-replicated chunks', () => one('max(strata_under_replicated_chunks)') === 0, 120_000, 3000);
+      check(true, 'under-replicated chunks back to 0 after the node returned');
 
-    await sleep(10_000); // one more scrape of every counter
-    const w = `${Math.ceil((Date.now() - tStart) / 1000) + 30}s`;
-    const v = {
-      uploads: one(`sum(increase(strata_uploads_total{result="available"}[${w}]))`),
-      downloads: one(`sum(increase(strata_downloads_total{result="ok"}[${w}]))`),
-      latencyFaults: one(`sum(increase(strata_chaos_injections_total{mode="latency"}[${w}]))`),
-      errorFaults: one(`sum(increase(strata_chaos_injections_total{mode="error_rate"}[${w}]))`),
-      fallbacks: one(`sum(increase(strata_read_fallbacks_total[${w}]))`),
-      downMin: one(`min_over_time(max(strata_node_up{node_id="storage-2"})[${w}:5s])`),
-      transitions: one(`sum(increase(strata_node_down_transitions_total{node_id="storage-2"}[${w}]))`),
-      repairs: one(`sum(increase(strata_repairs_total{result="success"}[${w}]))`),
-      underMax: one(`max_over_time(max(strata_under_replicated_chunks)[${w}:5s])`),
-      p95: one(`max_over_time(histogram_quantile(0.95, sum by (le) (rate(strata_http_duration_seconds_bucket{route!~"/health|/ready|/openapi.json|/metrics"}[1m])))[${w}:15s])`),
-      err4xx: one(`sum(increase(strata_http_requests_total{code_class="4xx"}[${w}]))`),
-    };
-    const r1 = (x) => (Number.isFinite(x) ? Math.round(x * 10) / 10 : x);
-    check(v.uploads > 0 && v.downloads > 0, `Prometheus counted the traffic: ~${r1(v.uploads)} uploads available, ~${r1(v.downloads)} downloads ok, ~${r1(v.err4xx)} 4xx responses`);
-    check(v.latencyFaults > 0 && v.errorFaults > 0, `chaos injections recorded: ~${r1(v.latencyFaults)} latency, ~${r1(v.errorFaults)} error-rate faults; ~${r1(v.fallbacks)} reads used another replica`);
-    check(v.downMin === 0 && v.transitions >= 1, `node loss recorded: storage-2 strata_node_up reached 0; ~${r1(v.transitions)} DOWN transition(s)`);
-    check(v.repairs > 0, `repairs recorded: ~${r1(v.repairs)} successful repairs; under-replicated peaked at ${v.underMax} and returned to 0`);
-    console.log(`  peak p95 business latency in the window: ${r1(v.p95 * 1000)} ms (increase() values are extrapolated by Prometheus)`);
-    console.log(`  drill window ${new Date(tStart).toISOString()} .. ${new Date().toISOString()}`);
+      await sleep(10_000); // one more scrape of every counter
+      const w = `${Math.ceil((Date.now() - tStart) / 1000) + 30}s`;
+      const v = {
+        uploads: one(`sum(increase(strata_uploads_total{result="available"}[${w}]))`),
+        downloads: one(`sum(increase(strata_downloads_total{result="ok"}[${w}]))`),
+        latencyFaults: one(`sum(increase(strata_chaos_injections_total{mode="latency"}[${w}]))`),
+        errorFaults: one(`sum(increase(strata_chaos_injections_total{mode="error_rate"}[${w}]))`),
+        fallbacks: one(`sum(increase(strata_read_fallbacks_total[${w}]))`),
+        downMin: one(`min_over_time(max(strata_node_up{node_id="storage-2"})[${w}:5s])`),
+        transitions: one(`sum(increase(strata_node_down_transitions_total{node_id="storage-2"}[${w}]))`),
+        repairs: one(`sum(increase(strata_repairs_total{result="success"}[${w}]))`),
+        underMax: one(`max_over_time(max(strata_under_replicated_chunks)[${w}:5s])`),
+        p95: one(`max_over_time(histogram_quantile(0.95, sum by (le) (rate(strata_http_duration_seconds_bucket{route!~"/health|/ready|/openapi.json|/metrics"}[1m])))[${w}:15s])`),
+        err4xx: one(`sum(increase(strata_http_requests_total{code_class="4xx"}[${w}]))`),
+      };
+      const r1 = (x) => (Number.isFinite(x) ? Math.round(x * 10) / 10 : x);
+      check(v.uploads > 0 && v.downloads > 0, `Prometheus counted the traffic: ~${r1(v.uploads)} uploads available, ~${r1(v.downloads)} downloads ok, ~${r1(v.err4xx)} 4xx responses`);
+      check(v.latencyFaults > 0 && v.errorFaults > 0, `chaos injections recorded: ~${r1(v.latencyFaults)} latency, ~${r1(v.errorFaults)} error-rate faults; ~${r1(v.fallbacks)} reads used another replica`);
+      check(v.downMin === 0 && v.transitions >= 1, `node loss recorded: storage-2 strata_node_up reached 0; ~${r1(v.transitions)} DOWN transition(s)`);
+      check(v.repairs > 0, `repairs recorded: ~${r1(v.repairs)} successful repairs; under-replicated peaked at ${v.underMax} and returned to 0`);
+      console.log(`  peak p95 business latency in the window: ${r1(v.p95 * 1000)} ms (increase() values are extrapolated by Prometheus)`);
+      console.log(`  drill window ${new Date(tStart).toISOString()} .. ${new Date().toISOString()}`);
+    } finally {
+      // restore the lab whatever happened: no chaos rules, three storage nodes
+      try { inPod(`out(await Promise.all([0, 1, 2].map(async (i) => (await j(U.storage(i) + '/chaos', { method: 'DELETE', headers: OP })).status)));`); } catch { /* a node may be absent */ }
+      if (kjson('get', 'statefulset', 'storage').spec.replicas !== 3) {
+        console.log(`  restoring storage to 3 replicas  ${stamp()}`);
+        k('scale', 'statefulset', 'storage', '--replicas=3');
+        await waitReady('storage', 3);
+      }
+    }
   },
 
   async inventory() {
