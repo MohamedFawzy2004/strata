@@ -27,6 +27,8 @@ const world = {
   // Deterministic interleaving: while set, storage DELETEs announce themselves and wait for the gate.
   deleteGate: null as null | { started: () => void; release: Promise<void> },
   resetDeletes: new Set<string>(), // node resets the connection on DELETE: outcome unknown to the caller
+  // While set, storage PUTs announce themselves and wait: holds an upload in flight.
+  putGate: null as null | { started: () => void; release: Promise<void> },
 };
 function resetWorld() {
   for (const id of NODES) {
@@ -38,6 +40,7 @@ function resetWorld() {
   world.integrityRequests.length = 0;
   world.deleteGate = null;
   world.resetDeletes.clear();
+  world.putGate = null;
 }
 const send = (res: ServerResponse, status: number, data: unknown) =>
   res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(
@@ -74,6 +77,14 @@ const fake = createServer((req: IncomingMessage, res) => {
       const [node, id] = [m[1]!, Number(m[2])];
       const store = world.objects.get(node)!;
       if (world.status.get(node) === 'DOWN') return void res.destroy();
+      if (req.method === 'PUT' && world.putGate) {
+        const gate = world.putGate;
+        gate.started();
+        return void gate.release.then(() => {
+          store.set(id, body);
+          send(res, 201, { chunk_id: String(id), node_id: node, size: body.length, hash: sha(body), created: true });
+        });
+      }
       if (req.method === 'PUT') {
         if (world.failPut.has(node)) return send(res, 500, { code: 'DISK_ERROR', message: 'injected' });
         if (sha(body) !== req.headers['x-chunk-sha256']) return send(res, 400, { code: 'DIGEST_MISMATCH', message: 'bad' });
@@ -462,5 +473,41 @@ describe('replica updates and X01 reverse lookup (Replication only)', () => {
     const page2 = await get(`node_id=storage-1&file_id=${id}&limit=3&after_id=${page1.next_cursor}&through_id=${page1.through_id}`);
     assert.equal(page2.items.length, 1);
     assert.equal(page2.next_cursor, null);
+  });
+});
+
+describe('transfer capacity (resource limit)', () => {
+  test('at MAX_CONCURRENT_TRANSFERS a further upload or download gets 503 BUSY with Retry-After; the slot is freed after', async () => {
+    const small = await buildApp({ ...cfg, maxConcurrentTransfers: 1 }, pool, state);
+    try {
+      const existing = (await upload(randomBytes(100))).json().data.file_id as number;
+      let started!: () => void;
+      const reached = new Promise<void>((r) => (started = r));
+      let release!: () => void;
+      world.putGate = { started, release: new Promise<void>((r) => (release = r)) };
+      const injectUpload = (content: Buffer) => {
+        const mp = multipart(content);
+        return small.app.inject({ method: 'POST', url: '/files', payload: mp.payload, headers: { ...mp.headers, ...as() } });
+      };
+      const first = injectUpload(randomBytes(100));
+      await reached; // the first upload holds the only slot
+      const second = await injectUpload(randomBytes(100));
+      assert.equal(second.statusCode, 503, second.body);
+      assert.equal(second.json().error.code, 'BUSY');
+      assert.equal(second.headers['retry-after'], '1');
+      const dl = await small.app.inject({ method: 'GET', url: `/files/${existing}/download`, headers: as() });
+      assert.equal(dl.statusCode, 503);
+      assert.equal(dl.json().error.code, 'BUSY');
+      world.putGate = null;
+      release();
+      assert.equal((await first).statusCode, 201);
+      assert.equal((await injectUpload(randomBytes(100))).statusCode, 201, 'slot released after a completed upload');
+      const ok = await small.app.inject({ method: 'GET', url: `/files/${existing}/download`, headers: as() });
+      assert.equal(ok.statusCode, 200);
+      assert.equal((await injectUpload(randomBytes(100))).statusCode, 201, 'slot released after a completed download');
+    } finally {
+      world.putGate = null;
+      await small.app.close();
+    }
   });
 });

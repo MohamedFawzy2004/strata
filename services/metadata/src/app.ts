@@ -7,7 +7,7 @@ import multipart from '@fastify/multipart';
 import pg from 'pg';
 import {
   AppError, asAppError, binarySchema, callerTokens, createService, errors, errorSchema, int, ok, PgState, secret, str, successSchema, withTx,
-  type FastifyRequest, type Service,
+  type FastifyReply, type FastifyRequest, type Service,
 } from '@strata/kit';
 import {
   deleteChunk, getVerifiedChunk, Membership, ordinal, planChunk, putChunk, sha256, UserVerifier, type NodeInfo, type Peers,
@@ -26,6 +26,7 @@ export interface MetadataConfig {
   maxUploadBytes: number;
   replicationFactor: number;
   staleUploadSeconds: number;
+  maxConcurrentTransfers: number;
   readySentinel?: string;
 }
 
@@ -45,6 +46,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): MetadataConfig {
     maxUploadBytes: int(env, 'MAX_UPLOAD_BYTES', 33_554_432, 1024, 1_073_741_824),
     replicationFactor: int(env, 'REPLICATION_FACTOR', 2, 1, 3),
     staleUploadSeconds: int(env, 'STALE_UPLOAD_SECONDS', 600, 30, 86400),
+    maxConcurrentTransfers: int(env, 'MAX_CONCURRENT_TRANSFERS', 16, 1, 256),
     readySentinel: env.READY_SENTINEL,
   };
 }
@@ -110,6 +112,29 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
   const membership = new Membership(peers);
   const uploads = metrics.counter('strata_uploads_total', 'Uploads by outcome.', ['result']);
   const downloads = metrics.counter('strata_downloads_total', 'Downloads by outcome.', ['result']);
+
+  // Bounds per-pod transfer memory: an upload or download holds at most about two chunks (2 MiB) at a time,
+  // so the limit caps transfer buffers at roughly 2 MiB x MAX_CONCURRENT_TRANSFERS. Beyond it the pod answers
+  // 503 BUSY with Retry-After instead of queueing work it may not have memory for.
+  let transfers = 0;
+  const transfersRejected = metrics.counter('strata_transfers_rejected_total', 'Uploads and downloads refused because the pod was at capacity.', ['kind']);
+  function acquireTransfer(reply: FastifyReply, kind: 'upload' | 'download'): void {
+    if (transfers >= cfg.maxConcurrentTransfers) {
+      transfersRejected.inc({ kind });
+      reply.header('retry-after', '1');
+      throw errors.unavailable('BUSY', 'Too many transfers in progress on this instance; retry shortly.', { limit: cfg.maxConcurrentTransfers });
+    }
+    transfers++;
+    let held = true;
+    const release = () => {
+      if (held) {
+        held = false;
+        transfers--;
+      }
+    };
+    reply.raw.once('close', release); // finished, failed or aborted by the client
+    reply.raw.once('finish', release);
+  }
   const fallbacks = metrics.counter('strata_read_fallbacks_total', 'Chunk reads that needed another replica.', ['reason']);
   const underReplicated = metrics.gauge('strata_under_replicated_chunks', 'Chunks of available files with fewer verified replicas on UP nodes than the factor.');
   const locationsGauge = metrics.gauge('strata_chunk_locations', 'Verified replica locations per node.', ['node_id']);
@@ -232,6 +257,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
       const key = req.headers['idempotency-key'] as string | undefined;
       const declared = req.headers['x-content-sha256'] as string | undefined;
       if (key && !declared) throw errors.badRequest('An Idempotency-Key requires X-Content-SHA256 so a replay can be matched to its content.');
+      acquireTransfer(reply, 'upload');
 
       const part = await req.file();
       if (!part || part.fieldname !== 'file') throw errors.badRequest('Missing multipart field "file".');
@@ -436,6 +462,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
     async (req, reply) => {
       const { id } = req.params as { id: number };
       const f = await ownedFile(id, req.user!.userId);
+      acquireTransfer(reply, 'download');
       const chunks = await manifest(id);
       const nodes = await nodeMap(req.id);
       // The first chunk is read before headers are sent, so a total outage yields a clean 503 envelope.
