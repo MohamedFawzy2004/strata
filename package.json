@@ -15,6 +15,7 @@
     "lint": "node scripts/lint.mjs",
     "test": "npm run test --workspaces --if-present",
     "test:integration": "node --test --test-concurrency=1 \"tests/integration/**/*.test.ts\"",
+    "test:contract": "node --test --test-concurrency=1 tests/contract/routes.test.ts",
     "routes:check": "node scripts/routes-check.mjs",
     "openapi": "node scripts/export-openapi.mjs",
     "dev:secrets": "node scripts/dev-secrets.mjs",

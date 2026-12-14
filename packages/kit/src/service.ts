@@ -126,6 +126,23 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
     },
   });
 
+  // Every documented route also documents the failures the shared guards and validators produce, so the
+  // OpenAPI files list every status a client can actually receive (checked by tests/contract/routes.test.ts):
+  // 400 when the route validates input, 401 for user-bearer routes, 403 for internal or operator routes.
+  app.addHook('onRoute', (route) => {
+    const schema = route.schema as
+      | { hide?: boolean; response?: Record<string, unknown>; body?: unknown; querystring?: unknown; params?: unknown; security?: Array<Record<string, unknown>> }
+      | undefined;
+    if (!schema?.response || schema.hide) return;
+    const add = (code: string) => {
+      if (!schema.response![code]) schema.response![code] = errorSchema;
+    };
+    if (schema.body || schema.querystring || schema.params) add('400');
+    const schemes = new Set((schema.security ?? []).flatMap((s) => Object.keys(s)));
+    if (schemes.has('userBearer')) add('401');
+    if (schemes.has('internalCaller') || schemes.has('operator')) add('403');
+  });
+
   const OPS = new Set(['/health', '/ready', '/metrics', '/openapi.json']);
   app.addHook('onRequest', async (req, reply) => {
     req.strataStart = process.hrtime.bigint();
@@ -222,7 +239,13 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
 
   app.get(
     '/metrics',
-    { schema: { tags: opsTags, summary: 'Prometheus exposition text (internal).', produces: ['text/plain'] } },
+    {
+      schema: {
+        tags: opsTags,
+        summary: 'Prometheus exposition text (internal).',
+        response: { 200: { description: 'Prometheus text format 0.0.4', content: { 'text/plain': { schema: { type: 'string' } } } } },
+      },
+    },
     async (_req, reply) => {
       reply.header('content-type', metrics.registry.contentType);
       return metrics.registry.metrics();

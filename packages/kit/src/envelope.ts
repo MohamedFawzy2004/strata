@@ -82,6 +82,11 @@ export const errorSchema = {
   },
 } as const;
 
+/** A documented 200 whose body is raw octets (chunk or file bytes), not a JSON envelope. */
+export function binarySchema(description: string): object {
+  return { description, content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } };
+}
+
 export function successSchema(data: object): object {
   return {
     type: 'object',

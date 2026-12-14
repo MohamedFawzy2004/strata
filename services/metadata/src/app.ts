@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import multipart from '@fastify/multipart';
 import pg from 'pg';
 import {
-  AppError, asAppError, callerTokens, createService, errors, errorSchema, int, ok, PgState, secret, str, successSchema, withTx,
+  AppError, asAppError, binarySchema, callerTokens, createService, errors, errorSchema, int, ok, PgState, secret, str, successSchema, withTx,
   type FastifyRequest, type Service,
 } from '@strata/kit';
 import {
@@ -430,8 +430,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
         summary: 'Stream the file bytes in chunk order. Every chunk is verified (length + SHA-256) before it is sent.',
         security: [{ userBearer: [] }],
         params: idParam,
-        produces: ['application/octet-stream'],
-        response: { 404: errorSchema, 503: errorSchema },
+        response: { 200: binarySchema('File bytes in chunk order. X-Content-SHA256 carries the whole-file digest.'), 404: errorSchema, 503: errorSchema },
       },
     },
     async (req, reply) => {
@@ -646,6 +645,26 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
             through_id: { type: 'integer', minimum: 0 },
             limit: { type: 'integer', minimum: 1, maximum: 500, default: 100 },
           },
+        },
+        response: {
+          200: successSchema({
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    chunk_id: { type: 'integer' }, file_id: { type: 'integer' }, chunk_no: { type: 'integer' }, size: { type: 'integer' },
+                    hash: { type: 'string' }, version: { type: 'integer' }, expected_rf: { type: 'integer' },
+                    replicas: { type: 'array', items: { type: 'string' } },
+                  },
+                },
+              },
+              through_id: { type: 'integer' },
+              next_cursor: { type: ['integer', 'null'] },
+            },
+          }),
         },
       },
     },

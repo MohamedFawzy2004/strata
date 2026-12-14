@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  AppError, callerTokens, callJson, createService, errors, errorSchema, int, ok, secret, str, successSchema, UpstreamError,
+  AppError, binarySchema, callerTokens, callJson, createService, errors, errorSchema, int, ok, secret, str, successSchema, UpstreamError,
   type FastifyRequest, type Service,
 } from '@strata/kit';
 import { Catalog, Chaos, CHUNK_ID, sha256 } from './catalog.ts';
@@ -176,8 +176,7 @@ export async function buildApp(cfg: StorageConfig, random: () => number = Math.r
         summary: 'Read chunk octets. Headers carry the stored size and SHA-256; callers verify against Metadata.',
         security: [{ internalCaller: [] }],
         params: idParams,
-        produces: ['application/octet-stream'],
-        response: { 404: errorSchema, 503: errorSchema },
+        response: { 200: binarySchema('Chunk octets. X-Chunk-SHA256 and X-Chunk-Size carry the stored digest and length.'), 404: errorSchema, 503: errorSchema },
       },
     },
     async (req, reply) => {

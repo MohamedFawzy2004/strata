@@ -133,6 +133,9 @@ jobs:
       - name: Upload/download flow with checksums (14 tests)
         timeout-minutes: 8
         run: node --test --test-concurrency=1 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/integration.xml "tests/integration/**/*.test.ts"
+      - name: Route contract (39 mandatory route instances + X01, success and failure paths, schema-validated)
+        timeout-minutes: 5
+        run: node --test --test-concurrency=1 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/contract.xml tests/contract/routes.test.ts
       - name: Storage node loss and recovery
         timeout-minutes: 8
         run: node --test --test-concurrency=1 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/recovery.xml "tests/recovery/**/*.test.ts"
