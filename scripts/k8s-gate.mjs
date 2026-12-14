@@ -339,7 +339,7 @@ const STEP = {
     const d = downloadSha();
     const m = manifest();
     check(d.status === 200 && d.sha === FIXTURE_SHA && m.length === 6 && m.every((c) => c.replicas.length === 2),
-      `seeded file ${S.fileId.slice(0, 8)}... still byte-exact (sha256 ${d.sha?.slice(0, 16)}..., ${m.length} chunks x 2 replicas)`);
+      `seeded file #${S.fileId} still byte-exact (sha256 ${d.sha?.slice(0, 16)}..., ${m.length} chunks x 2 replicas)`);
   },
 
   async restart() {
