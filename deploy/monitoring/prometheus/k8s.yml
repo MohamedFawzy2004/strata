@@ -1,0 +1,42 @@
+# Prometheus for the Kubernetes lab (namespace strata-monitoring). The local profile uses local.yml.
+# Targets are discovered, not listed: every pod in namespace strata that carries
+# prometheus.io/scrape="true" is scraped on its prometheus.io/port (the 11 application pods).
+global:
+  scrape_interval: 5s        # matches the 5 s heartbeat so a 15 s DOWN is visible as it happens
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+  external_labels: { cluster: strata-minikube }
+rule_files: [/etc/prometheus/rules.yml]
+scrape_configs:
+  - job_name: strata
+    honor_labels: true       # keep each service's own `service` label (same value as the target label)
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: { names: [strata] }
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        regex: "true"
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_phase]
+        regex: Running
+        action: keep
+      # one target per pod: every application container declares exactly one port, named "http"
+      # (Prometheus regexes are RE2, so port-number = annotation cannot be matched with a backreference)
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: http
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        regex: (.+);(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        target_label: service
+  - job_name: prometheus
+    static_configs: [{ targets: [localhost:9090], labels: { service: prometheus } }]

@@ -1,0 +1,36 @@
+# Shared by the Kubernetes and local Prometheus. Alerts are evaluated and visible in Prometheus
+# (/alerts) and on the dashboard; no Alertmanager is deployed in the lab, so nothing is sent anywhere.
+groups:
+  - name: strata.recording
+    rules:
+      - record: strata:http_requests:rate1m
+        expr: sum by (service, code_class) (rate(strata_http_requests_total{route!~"/health|/ready|/openapi.json"}[1m]))
+      - record: strata:targets_up:ratio
+        expr: avg(up{job="strata"})
+  - name: strata.alerts
+    rules:
+      - alert: StrataStorageNodeDown
+        expr: max by (node_id) (strata_node_up) == 0
+        for: 0s
+        labels: { severity: critical }
+        annotations: { summary: "Storage node {{ $labels.node_id }} is DOWN in the Registry" }
+      - alert: StrataUnderReplicated
+        expr: max(strata_under_replicated_chunks) > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $value }} chunks below the replication factor for 2 minutes" }
+      - alert: StrataTargetDown
+        expr: up{job="strata"} == 0
+        for: 1m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.pod }} has not answered /metrics for 1 minute" }
+      - alert: StrataHighErrorRatio
+        expr: sum(rate(strata_http_requests_total{code_class="5xx"}[2m])) / clamp_min(sum(rate(strata_http_requests_total{route!~"/health|/ready"}[2m])), 1e-9) > 0.05
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: "More than 5% of requests answered 5xx for 2 minutes" }
+      - alert: StrataNodeDownUndelivered
+        expr: max(strata_outbox_pending) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations: { summary: "A NodeDown event has waited more than 1 minute for delivery" }

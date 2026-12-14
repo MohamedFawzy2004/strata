@@ -36,7 +36,7 @@ add('REQUIRED', 'dependencies', deps.length === 0, deps.length ? `missing ${deps
 
 // .env: key names only
 const NEEDED = ['AUTH_DB_PASSWORD', 'METADATA_DB_PASSWORD', 'REGISTRY_DB_PASSWORD', 'REPLICATION_DB_PASSWORD', 'JWT_SECRET',
-  'OPERATOR_TOKEN', 'TOKEN_METADATA', 'TOKEN_REGISTRY', 'TOKEN_REPLICATION', 'TOKEN_STORAGE'];
+  'OPERATOR_TOKEN', 'TOKEN_METADATA', 'TOKEN_REGISTRY', 'TOKEN_REPLICATION', 'TOKEN_STORAGE', 'GRAFANA_ADMIN_PASSWORD'];
 const envPath = join(root, '.env');
 if (!existsSync(envPath)) {
   add('REQUIRED', '.env', false, 'missing: run node scripts/dev-secrets.mjs');

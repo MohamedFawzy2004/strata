@@ -1,0 +1,29 @@
+# Monitoring for the Kubernetes lab: Prometheus + Grafana in namespace strata-monitoring.
+#   node scripts/k8s-secrets.mjs | kubectl --context strata apply -f -   (creates grafana-admin)
+#   kubectl --context strata apply -k deploy/monitoring
+# No global namespace transform: the Role that lets Prometheus discover pods lives in namespace strata.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs: { app.kubernetes.io/part-of: strata }
+    includeSelectors: false
+resources:
+  - k8s/namespace.yaml
+  - k8s/rbac.yaml
+  - k8s/prometheus.yaml
+  - k8s/grafana.yaml
+configMapGenerator:
+  - name: prometheus-config
+    namespace: strata-monitoring
+    files:
+      - prometheus.yml=prometheus/k8s.yml
+      - rules.yml=prometheus/rules.yml
+  - name: grafana-datasources
+    namespace: strata-monitoring
+    files: [grafana/provisioning/datasources/prometheus.yml]
+  - name: grafana-dashboard-provider
+    namespace: strata-monitoring
+    files: [grafana/provisioning/dashboards/strata.yml]
+  - name: grafana-dashboards
+    namespace: strata-monitoring
+    files: [grafana/dashboards/strata-overview.json]

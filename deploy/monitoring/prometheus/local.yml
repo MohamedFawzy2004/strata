@@ -1,0 +1,24 @@
+# Prometheus for the local profile (scripts/dev-up.mjs [--ha]), run by deploy/monitoring/compose.yaml.
+# The services bind 127.0.0.1 on the host; Docker Desktop's host.docker.internal reaches them
+# without exposing them on the LAN. Labels mirror the Kubernetes job so one dashboard serves both.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+  external_labels: { cluster: strata-local }
+rule_files: [/etc/prometheus/rules.yml]
+scrape_configs:
+  - job_name: strata
+    honor_labels: true
+    static_configs:
+      - { targets: ["host.docker.internal:7101"], labels: { service: auth, pod: auth, instance: auth } }
+      - { targets: ["host.docker.internal:7102"], labels: { service: metadata, pod: metadata, instance: metadata } }
+      - { targets: ["host.docker.internal:7104"], labels: { service: registry, pod: registry, instance: registry } }
+      - { targets: ["host.docker.internal:7105"], labels: { service: replication, pod: replication, instance: replication } }
+      - { targets: ["host.docker.internal:7106"], labels: { service: registry, pod: registry-b, instance: registry-b } }
+      - { targets: ["host.docker.internal:7107"], labels: { service: replication, pod: replication-b, instance: replication-b } }
+      - { targets: ["host.docker.internal:7110"], labels: { service: storage, pod: storage-0, instance: storage-0 } }
+      - { targets: ["host.docker.internal:7111"], labels: { service: storage, pod: storage-1, instance: storage-1 } }
+      - { targets: ["host.docker.internal:7112"], labels: { service: storage, pod: storage-2, instance: storage-2 } }
+  - job_name: prometheus
+    static_configs: [{ targets: [localhost:9090], labels: { service: prometheus } }]

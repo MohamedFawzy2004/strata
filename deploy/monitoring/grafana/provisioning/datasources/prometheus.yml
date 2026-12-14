@@ -1,0 +1,13 @@
+# Same file for Kubernetes and the local compose stack: both name the Prometheus host "prometheus".
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: strata-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s
+      httpMethod: POST

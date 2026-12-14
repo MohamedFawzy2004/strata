@@ -1,0 +1,20 @@
+# Least privilege: Prometheus may only discover (get/list/watch) pods in namespace strata.
+# No cluster-wide access, no secrets, no write verbs.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: prometheus, namespace: strata-monitoring }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: prometheus-discovery, namespace: strata }
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: prometheus-discovery, namespace: strata }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: prometheus-discovery }
+subjects:
+  - { kind: ServiceAccount, name: prometheus, namespace: strata-monitoring }
