@@ -27,6 +27,8 @@ export interface MetadataConfig {
   replicationFactor: number;
   staleUploadSeconds: number;
   maxConcurrentTransfers: number;
+  maxTransfersPerUser: number;
+  idleTimeoutMs: number;
   readySentinel?: string;
 }
 
@@ -47,6 +49,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): MetadataConfig {
     replicationFactor: int(env, 'REPLICATION_FACTOR', 2, 1, 3),
     staleUploadSeconds: int(env, 'STALE_UPLOAD_SECONDS', 600, 30, 86400),
     maxConcurrentTransfers: int(env, 'MAX_CONCURRENT_TRANSFERS', 16, 1, 256),
+    maxTransfersPerUser: int(env, 'MAX_TRANSFERS_PER_USER', 4, 1, 64),
+    idleTimeoutMs: int(env, 'IDLE_TIMEOUT_MS', 30_000, 1000, 600_000),
     readySentinel: env.READY_SENTINEL,
   };
 }
@@ -102,6 +106,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
     readiness: () => state.check(),
     acceptingTraffic: () => state.migrated,
     readySentinel: cfg.readySentinel,
+    idleTimeoutMs: cfg.idleTimeoutMs,
     callerTokens: cfg.callerTokens,
     operatorToken: cfg.operatorToken,
     drainMs: 2000,
@@ -115,21 +120,30 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
 
   // Bounds per-pod transfer memory: an upload or download holds at most about two chunks (2 MiB) at a time,
   // so the limit caps transfer buffers at roughly 2 MiB x MAX_CONCURRENT_TRANSFERS. Beyond it the pod answers
-  // 503 BUSY with Retry-After instead of queueing work it may not have memory for.
+  // 503 BUSY with Retry-After instead of queueing work it may not have memory for. A per-user cap keeps one
+  // account from taking every slot, and the idle timeout (createService) frees a slot held by a stalled client.
   let transfers = 0;
+  const perUser = new Map<number, number>();
   const transfersRejected = metrics.counter('strata_transfers_rejected_total', 'Uploads and downloads refused because the pod was at capacity.', ['kind']);
-  function acquireTransfer(reply: FastifyReply, kind: 'upload' | 'download'): void {
-    if (transfers >= cfg.maxConcurrentTransfers) {
+  function acquireTransfer(reply: FastifyReply, kind: 'upload' | 'download', userId: number): void {
+    const mine = perUser.get(userId) ?? 0;
+    const scope = mine >= cfg.maxTransfersPerUser ? 'user' : transfers >= cfg.maxConcurrentTransfers ? 'instance' : null;
+    if (scope) {
       transfersRejected.inc({ kind });
       reply.header('retry-after', '1');
-      throw errors.unavailable('BUSY', 'Too many transfers in progress on this instance; retry shortly.', { limit: cfg.maxConcurrentTransfers });
+      const limit = scope === 'user' ? cfg.maxTransfersPerUser : cfg.maxConcurrentTransfers;
+      throw errors.unavailable('BUSY', 'Too many transfers in progress; retry shortly.', { scope, limit });
     }
     transfers++;
+    perUser.set(userId, mine + 1);
     let held = true;
     const release = () => {
       if (held) {
         held = false;
         transfers--;
+        const left = (perUser.get(userId) ?? 1) - 1;
+        if (left > 0) perUser.set(userId, left);
+        else perUser.delete(userId);
       }
     };
     reply.raw.once('close', release); // finished, failed or aborted by the client
@@ -257,7 +271,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
       const key = req.headers['idempotency-key'] as string | undefined;
       const declared = req.headers['x-content-sha256'] as string | undefined;
       if (key && !declared) throw errors.badRequest('An Idempotency-Key requires X-Content-SHA256 so a replay can be matched to its content.');
-      acquireTransfer(reply, 'upload');
+      acquireTransfer(reply, 'upload', owner);
 
       const part = await req.file();
       if (!part || part.fieldname !== 'file') throw errors.badRequest('Missing multipart field "file".');
@@ -462,7 +476,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
     async (req, reply) => {
       const { id } = req.params as { id: number };
       const f = await ownedFile(id, req.user!.userId);
-      acquireTransfer(reply, 'download');
+      acquireTransfer(reply, 'download', req.user!.userId);
       const chunks = await manifest(id);
       const nodes = await nodeMap(req.id);
       // The first chunk is read before headers are sent, so a total outage yields a clean 503 envelope.

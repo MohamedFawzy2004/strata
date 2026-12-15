@@ -30,6 +30,11 @@ export interface ServiceOptions {
   /** Milliseconds to keep serving after SIGTERM while readiness reports 503. */
   drainMs?: number;
   /**
+   * A connection with no bytes moving in either direction for this long is closed (default 30 s).
+   * Stops a stalled upload or a client that stops reading a download from holding a slot forever.
+   */
+  idleTimeoutMs?: number;
+  /**
    * Business routes answer 503 NOT_READY until this returns true (e.g. migrations applied).
    * The process listens early so liveness and readiness are observable during startup.
    */
@@ -73,6 +78,7 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
   const pod = process.env.HOSTNAME ?? 'local';
   const app = Fastify({
     bodyLimit: opts.bodyLimit ?? 1_048_576,
+    connectionTimeout: opts.idleTimeoutMs ?? 30_000,
     // Our own onResponse hook writes one structured line per request; Fastify's per-request lines are off.
     logController: new LogController({ disableRequestLogging: true, requestIdLogLabel: 'request_id' }),
     genReqId: (req) => {

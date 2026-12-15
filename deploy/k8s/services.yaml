@@ -65,6 +65,8 @@ data:
   REPLICATION_URL: "http://replication:7105"
   MAX_UPLOAD_BYTES: "33554432"
   MAX_CONCURRENT_TRANSFERS: "16"   # ~2 MiB of buffers each: about 32 MiB of a 384Mi limit
+  MAX_TRANSFERS_PER_USER: "4"      # one account cannot take every slot
+  IDLE_TIMEOUT_MS: "30000"         # a stalled transfer loses its connection and slot
 ---
 apiVersion: apps/v1
 kind: Deployment

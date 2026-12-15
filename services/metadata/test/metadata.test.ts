@@ -6,6 +6,7 @@ import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { connect } from 'node:net';
 import pg from 'pg';
 import { PgState } from '@strata/kit';
 import { freshDatabase, metricValue, silentLog } from '../../../tests/support/env.ts';
@@ -511,3 +512,86 @@ describe('transfer capacity (resource limit)', () => {
     }
   });
 });
+
+describe('transfer fairness and stall protection', () => {
+  const hold = () => {
+    let started!: () => void;
+    const reached = new Promise<void>((r) => (started = r));
+    let release!: () => void;
+    world.putGate = { started, release: new Promise<void>((r) => (release = r)) };
+    return { reached, release: () => { world.putGate = null; release(); } };
+  };
+
+  test('one user cannot take more than MAX_TRANSFERS_PER_USER slots; another user still gets in', async () => {
+    const small = await buildApp({ ...cfg, maxConcurrentTransfers: 4, maxTransfersPerUser: 1 }, pool, state);
+    const up = (token: string) => {
+      const mp = multipart(randomBytes(100));
+      return small.app.inject({ method: 'POST', url: '/files', payload: mp.payload, headers: { ...mp.headers, ...as(token) } });
+    };
+    try {
+      const gate = hold();
+      const first = up('token-user-1');
+      await gate.reached;
+      const again = await within(up('token-user-1'), 3000, 'a second upload by the same user was admitted');
+      assert.equal(again.statusCode, 503, again.body);
+      assert.equal(again.json().error.code, 'BUSY');
+      assert.equal(again.json().error.details.scope, 'user');
+      const other = up('token-user-2'); // admitted: it waits on the same held storage PUT
+      gate.release();
+      assert.equal((await first).statusCode, 201);
+      assert.equal((await other).statusCode, 201, 'another user was not starved');
+    } finally {
+      world.putGate = null;
+      await small.app.close();
+    }
+  });
+
+  test('a stalled upload is disconnected after the idle timeout and its slot is released', async () => {
+    const small = await buildApp({ ...cfg, maxConcurrentTransfers: 1, idleTimeoutMs: 1000 }, pool, state);
+    let sock: ReturnType<typeof connect> | undefined;
+    try {
+      await small.app.listen({ port: 0, host: '127.0.0.1' });
+      const port = (small.app.server.address() as { port: number }).port;
+      const boundary = '----stall';
+      const head = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="slow.bin"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+      sock = connect(port, '127.0.0.1');
+      const closed = new Promise<number>((resolve) => {
+        const t0 = Date.now();
+        sock!.on('close', () => resolve(Date.now() - t0));
+      });
+      sock.on('error', () => undefined);
+      sock.write(
+        `POST /files HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer token-user-1\r\n` +
+        `Content-Type: multipart/form-data; boundary=${boundary}\r\nContent-Length: 100000\r\n\r\n${head}partial`,
+      );
+      // The stalled upload holds the only slot: a second upload is refused.
+      await new Promise((r) => setTimeout(r, 300));
+      const mp = multipart(randomBytes(100));
+      const during = await small.app.inject({ method: 'POST', url: '/files', payload: mp.payload, headers: { ...mp.headers, ...as() } });
+      assert.equal(during.statusCode, 503, 'slot held by the stalled upload');
+      const after = await Promise.race([closed, new Promise<number>((_, rej) => setTimeout(() => rej(new Error('stalled socket was never closed')), 8000))]);
+      assert.ok(after < 8000);
+      await waitFor(async () => {
+        const m2 = multipart(randomBytes(100));
+        const r = await small.app.inject({ method: 'POST', url: '/files', payload: m2.payload, headers: { ...m2.headers, ...as() } });
+        return r.statusCode === 201;
+      }, 3000);
+    } finally {
+      sock?.destroy();
+      await small.app.close();
+    }
+  });
+});
+
+async function waitFor(fn: () => Promise<boolean>, ms: number) {
+  const until = Date.now() + ms;
+  for (;;) {
+    if (await fn()) return;
+    if (Date.now() > until) throw new Error(`condition not met within ${ms} ms`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return Promise.race([p, new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${what} (no answer within ${ms} ms)`)), ms))]);
+}
