@@ -583,6 +583,40 @@ describe('transfer fairness and stall protection', () => {
   });
 });
 
+describe('transfer deadline', () => {
+  test('a slow-trickle upload that never goes idle is cut off at MAX_TRANSFER_MS and its slot is released', async () => {
+    const small = await buildApp({ ...cfg, maxConcurrentTransfers: 1, idleTimeoutMs: 30_000, maxTransferMs: 1500 }, pool, state);
+    let sock: ReturnType<typeof connect> | undefined;
+    let trickle: NodeJS.Timeout | undefined;
+    try {
+      await small.app.listen({ port: 0, host: '127.0.0.1' });
+      const port = (small.app.server.address() as { port: number }).port;
+      const boundary = '----trickle';
+      const head = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="slow.bin"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+      sock = connect(port, '127.0.0.1');
+      sock.on('error', () => undefined);
+      const t0 = Date.now();
+      const closed = new Promise<number>((resolve) => sock!.on('close', () => resolve(Date.now() - t0)));
+      sock.write(
+        `POST /files HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer token-user-1\r\n` +
+        `Content-Type: multipart/form-data; boundary=${boundary}\r\nContent-Length: 100000\r\n\r\n${head}`,
+      );
+      trickle = setInterval(() => sock!.writable && sock!.write('x'), 200); // never idle for long
+      const elapsed = await within(closed, 8000, 'trickling upload was never cut off');
+      assert.ok(elapsed >= 1000, `cut off too early (${elapsed} ms)`);
+      await waitFor(async () => {
+        const m2 = multipart(randomBytes(100));
+        const r = await small.app.inject({ method: 'POST', url: '/files', payload: m2.payload, headers: { ...m2.headers, ...as() } });
+        return r.statusCode === 201;
+      }, 3000);
+    } finally {
+      clearInterval(trickle);
+      sock?.destroy();
+      await small.app.close();
+    }
+  });
+});
+
 async function waitFor(fn: () => Promise<boolean>, ms: number) {
   const until = Date.now() + ms;
   for (;;) {

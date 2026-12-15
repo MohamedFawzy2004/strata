@@ -28,6 +28,7 @@ export interface MetadataConfig {
   staleUploadSeconds: number;
   maxConcurrentTransfers: number;
   maxTransfersPerUser: number;
+  maxTransferMs: number;
   idleTimeoutMs: number;
   readySentinel?: string;
 }
@@ -50,6 +51,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): MetadataConfig {
     staleUploadSeconds: int(env, 'STALE_UPLOAD_SECONDS', 600, 30, 86400),
     maxConcurrentTransfers: int(env, 'MAX_CONCURRENT_TRANSFERS', 16, 1, 256),
     maxTransfersPerUser: int(env, 'MAX_TRANSFERS_PER_USER', 4, 1, 64),
+    // 32 MiB in 5 minutes is about 110 KB/s; slower clients are cut off rather than holding a slot.
+    maxTransferMs: int(env, 'MAX_TRANSFER_MS', 300_000, 1000, 3_600_000),
     idleTimeoutMs: int(env, 'IDLE_TIMEOUT_MS', 30_000, 1000, 600_000),
     readySentinel: env.READY_SENTINEL,
   };
@@ -121,7 +124,8 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
   // Bounds per-pod transfer memory: an upload or download holds at most about two chunks (2 MiB) at a time,
   // so the limit caps transfer buffers at roughly 2 MiB x MAX_CONCURRENT_TRANSFERS. Beyond it the pod answers
   // 503 BUSY with Retry-After instead of queueing work it may not have memory for. A per-user cap keeps one
-  // account from taking every slot, and the idle timeout (createService) frees a slot held by a stalled client.
+  // account from taking every slot. The idle timeout (createService) frees a slot held by a stalled client, and
+  // MAX_TRANSFER_MS bounds a client that trickles bytes just often enough never to go idle.
   let transfers = 0;
   const perUser = new Map<number, number>();
   const transfersRejected = metrics.counter('strata_transfers_rejected_total', 'Uploads and downloads refused because the pod was at capacity.', ['kind']);
@@ -137,9 +141,12 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
     transfers++;
     perUser.set(userId, mine + 1);
     let held = true;
+    const deadline = setTimeout(() => reply.raw.destroy(), cfg.maxTransferMs); // closing releases the slot
+    deadline.unref();
     const release = () => {
       if (held) {
         held = false;
+        clearTimeout(deadline);
         transfers--;
         const left = (perUser.get(userId) ?? 1) - 1;
         if (left > 0) perUser.set(userId, left);

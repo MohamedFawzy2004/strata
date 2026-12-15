@@ -67,6 +67,7 @@ data:
   MAX_CONCURRENT_TRANSFERS: "16"   # ~2 MiB of buffers each: about 32 MiB of a 384Mi limit
   MAX_TRANSFERS_PER_USER: "4"      # one account cannot take every slot
   IDLE_TIMEOUT_MS: "30000"         # a stalled transfer loses its connection and slot
+  MAX_TRANSFER_MS: "300000"        # absolute cap: a trickling client cannot hold a slot past 5 min
 ---
 apiVersion: apps/v1
 kind: Deployment
