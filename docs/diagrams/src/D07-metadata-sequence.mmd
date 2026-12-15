@@ -13,6 +13,7 @@ sequenceDiagram
   C->>M: POST /files multipart (Idempotency-Key, X-Content-SHA256 optional)
   M->>A: GET /auth/verify
   A-->>M: 200 {user_id}
+  Note over C,M: Admission for uploads and downloads: at most 16 transfers per pod and 4 per user, else 503 BUSY with Retry-After 1. A transfer is cut off after 30 s without bytes or 5 min in total, which frees its slot.
   M->>MDB: INSERT files (status UPLOADING)
   loop each 1 MiB chunk, in order (one chunk buffered at a time)
     M->>MDB: INSERT chunks (chunk_no, sha256, size)
