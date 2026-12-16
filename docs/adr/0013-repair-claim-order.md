@@ -16,6 +16,9 @@ The Kubernetes gate failed its storage-loss step twice, both times right after a
 2. At `7f3da3a` (sweep moved behind events) storage-1 had been DOWN for a few seconds at startup. Its
    event queued about 4,800 `NODE_DOWN` tasks; 2,592 ended as `ALREADY_SATISFIED` and 2,260 were still
    ahead of the storage-2 repairs when the gate timed out.
+3. At `3eec4bf` (rule 2 below) the storage-2 repairs finished within 2 s, except two chunks that already
+   had a waiting task from storage-1's earlier DOWN. Tasks are deduplicated per chunk, so the storage-2
+   event was dropped and those tasks kept `failed_node = storage-1`, a node that was UP again.
 
 Throughput was as designed (480 tasks a minute across two pods). The order was wrong.
 
@@ -30,12 +33,17 @@ The claim orders by, in turn:
 
 If the Registry cannot be read, the down list is empty and the order is rules 1 and 3 only.
 
+A NodeDown for a different node re-targets the chunk's waiting task (`failed_node`, cause and event are
+replaced), so rule 2 sees the failure that is open now. A RUNNING task, an INTEGRITY task (its
+`failed_node` names the node with the bad copy, ADR 0008) and a repeat of the same failure are left alone.
+
 ## Consequences
 
 - A real node loss is repaired at full speed even behind a large backlog from a restart.
 - Tasks for a returned node and sweep tasks wait longer. They still run, so a copy the returned node really
   lost is still repaired.
 - One extra Registry read per worker tick (two pods, once a second).
-- Two unit tests: a 12-task sweep backlog, and a 12-task backlog for a returned node, each queued before
-  four repairs for a node that is DOWN. One claim batch must take the four repairs. Each failed before its
-  change.
+- Four unit tests: a 12-task sweep backlog, and a 12-task backlog for a returned node, each queued before
+  four repairs for a node that is DOWN (one claim batch must take the four); a waiting task re-targeted by a
+  newer NodeDown; an INTEGRITY task that is not re-targeted. Each failed before its change, or with the
+  guard removed.

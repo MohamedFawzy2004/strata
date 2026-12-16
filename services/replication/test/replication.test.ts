@@ -295,6 +295,37 @@ describe('repair priority', () => {
     assert.deepEqual(forNode(100).map((t) => t.status), ['SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED'], 'the node that is down now goes first');
     assert.ok(forNode(3000).every((t) => t.status === 'PENDING'), 'the returned node backlog waits');
   });
+
+  test('a newer NodeDown re-targets a waiting task for the same chunk instead of being dropped', async () => {
+    // Found by the k8s gate (3eec4bf): chunks 3761 and 3764 already had a task from storage-1's earlier DOWN, so the
+    // storage-2 event was deduplicated away and the task kept failed_node=storage-1 (back UP), at the back of the queue.
+    for (let id = 3100; id < 3112; id++) {
+      await pool.query(`INSERT INTO replication_tasks (chunk_id, failed_node, status, cause) VALUES ($1, 'storage-1', 'PENDING', 'NODE_DOWN')`, [id]);
+    }
+    seedFile(8, 110, 6); // chunk 111 lives on storage-1 and storage-2
+    await pool.query(`INSERT INTO replication_tasks (chunk_id, failed_node, status, cause) VALUES (111, 'storage-1', 'PENDING', 'NODE_DOWN')`);
+    world.status.set('storage-2', 'DOWN');
+    await nodeDown('storage-2');
+    assert.equal(await svc.scanInboxOnce(), 4, 'three new tasks and one re-targeted');
+    await svc.runTasksOnce();
+    const t111 = (await tasks()).find((t) => Number(t.chunk_id) === 111)!;
+    assert.equal(t111.status, 'SUCCEEDED', JSON.stringify(t111));
+    await nodeDown('storage-2');
+    assert.equal(await svc.scanInboxOnce(), 0, 'a repeated event still adds no work');
+  });
+
+  test('a NodeDown does not re-target an INTEGRITY task, which names the node with the bad copy', async () => {
+    seedFile(9, 120, 6); // chunk 121 lives on storage-1 and storage-2
+    await pool.query(`INSERT INTO replication_tasks (chunk_id, failed_node, status, cause) VALUES (121, 'storage-1', 'RETRY_WAIT', 'INTEGRITY')`);
+    await pool.query(`UPDATE replication_tasks SET next_run_at = now() + interval '1 hour' WHERE chunk_id = 121`);
+    world.status.set('storage-2', 'DOWN');
+    await nodeDown('storage-2');
+    assert.equal(await svc.scanInboxOnce(), 3, 'the INTEGRITY task is kept, not counted as new work');
+    const t121 = (await tasks()).find((t) => Number(t.chunk_id) === 121)!;
+    assert.deepEqual([t121.cause, t121.source_node ?? null, t121.status], ['INTEGRITY', null, 'RETRY_WAIT']);
+    const failed = (await pool.query('SELECT failed_node FROM replication_tasks WHERE chunk_id = 121')).rows[0].failed_node;
+    assert.equal(failed, 'storage-1');
+  });
 });
 
 describe('repair safety', () => {

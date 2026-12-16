@@ -238,9 +238,16 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
   }
 
   async function enqueue(chunkId: number, cause: string, failedNode: string | null, eventId: string | null): Promise<boolean> {
+    // One active task per chunk. A NodeDown for a different node re-targets a task that is still waiting, so the
+    // claim order (ADR 0013) sees the failure that is open now rather than an older one that may have recovered.
+    // A running task is left alone; a sweep (no failed node) never overrides an event; an INTEGRITY task keeps its
+    // failed_node, which names the node with the confirmed bad copy (target preference, ADR 0008).
     const res = await pool.query(
       `INSERT INTO replication_tasks (chunk_id, failed_node, status, cause, event_id) VALUES ($1, $2, 'PENDING', $3, $4)
-       ON CONFLICT (chunk_id) WHERE status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') DO NOTHING`,
+       ON CONFLICT (chunk_id) WHERE status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+       DO UPDATE SET failed_node = EXCLUDED.failed_node, cause = EXCLUDED.cause, event_id = EXCLUDED.event_id, updated_at = now()
+        WHERE EXCLUDED.cause = 'NODE_DOWN' AND replication_tasks.status <> 'RUNNING' AND replication_tasks.cause <> 'INTEGRITY'
+          AND replication_tasks.failed_node IS DISTINCT FROM EXCLUDED.failed_node`,
       [chunkId, failedNode, cause, eventId],
     );
     return (res.rowCount ?? 0) > 0;
