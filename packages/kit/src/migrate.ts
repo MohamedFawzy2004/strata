@@ -17,7 +17,15 @@ export function listMigrations(dir: string): Array<{ version: string; sql: strin
 
 export async function migratePostgres(db: SqlExecutor, dir: string, lockKey: number): Promise<string[]> {
   const applied: string[] = [];
-  await db.query('SELECT pg_advisory_lock($1)', [lockKey]);
+  // Waiting for another replica's migration lock, or running a long DDL, may legitimately exceed the pool's
+  // statement_timeout (pgPoolOptions). Lift it for this session; RESET restores the connection default.
+  await db.query('SET statement_timeout = 0');
+  try {
+    await db.query('SELECT pg_advisory_lock($1)', [lockKey]);
+  } catch (err) {
+    await db.query('RESET statement_timeout').catch(() => undefined);
+    throw err;
+  }
   try {
     await db.query(
       'CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())',
@@ -38,6 +46,7 @@ export async function migratePostgres(db: SqlExecutor, dir: string, lockKey: num
     }
   } finally {
     await db.query('SELECT pg_advisory_unlock($1)', [lockKey]);
+    await db.query('RESET statement_timeout');
   }
   return applied;
 }

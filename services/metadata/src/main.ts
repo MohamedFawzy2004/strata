@@ -1,9 +1,9 @@
 import pg from 'pg';
-import { PgState } from '@strata/kit';
+import { PgState, pgPoolOptions } from '@strata/kit';
 import { buildApp, loadConfig, MIGRATIONS } from './app.ts';
 
 const cfg = loadConfig(process.env);
-const pool = new pg.Pool({ connectionString: cfg.databaseUrl, max: 20, connectionTimeoutMillis: 2000 });
+const pool = new pg.Pool(pgPoolOptions(cfg.databaseUrl, process.env, 20));
 pool.on('error', () => undefined);
 const state = new PgState(pool, MIGRATIONS, 7102);
 const svc = await buildApp(cfg, pool, state);

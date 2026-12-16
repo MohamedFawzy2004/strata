@@ -5,6 +5,7 @@ metadata: { name: replication-config, labels: { app.kubernetes.io/name: replicat
 data:
   PORT: "7105"
   DRAIN_MS: "5000"
+  DB_STATEMENT_TIMEOUT_MS: "5000"   # server cancels a statement after 5 s (SECURITY.md finding 4)
   LOG_LEVEL: "info"
   REGISTRY_URL: "http://registry:7104"
   METADATA_URL: "http://metadata:7102"

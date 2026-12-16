@@ -156,7 +156,7 @@ export async function buildApp(cfg: StorageConfig, random: () => number = Math.r
       const body = req.body as Buffer | undefined;
       if (!Buffer.isBuffer(body) || body.length === 0) throw errors.badRequest('Chunk body must be non-empty octets.');
       const actual = sha256(body);
-      if (actual !== expected) throw errors.badRequest('Body digest does not match X-Chunk-SHA256.', { code: 'DIGEST_MISMATCH' });
+      if (actual !== expected) throw new AppError(400, 'DIGEST_MISMATCH', 'Body digest does not match X-Chunk-SHA256.', { expected });
       const result = await catalog.put(chunk_id, body, actual);
       if (result.status === 'conflict') throw errors.conflict('CHUNK_CONFLICT', 'Chunk id already holds different bytes.');
       refreshGauges();

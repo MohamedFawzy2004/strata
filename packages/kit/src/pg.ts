@@ -3,6 +3,7 @@
 import type { Pool, PoolClient } from 'pg';
 import { migratePostgres } from './migrate.ts';
 import type { ReadyCheck } from './service.ts';
+import { int } from './config.ts';
 
 export async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
@@ -65,4 +66,18 @@ export class PgState {
     }
     return checks;
   }
+}
+
+/**
+ * Pool settings shared by the PostgreSQL services. DB_STATEMENT_TIMEOUT_MS (default 5 s) makes the server cancel
+ * a statement that runs too long, e.g. one stuck behind a lock, so it cannot hold a request or a pool slot
+ * indefinitely. Migrations lift the limit for their own session (see migratePostgres).
+ */
+export function pgPoolOptions(connectionString: string, env: Record<string, string | undefined>, max: number) {
+  return {
+    connectionString,
+    max,
+    connectionTimeoutMillis: 2000,
+    statement_timeout: int(env, 'DB_STATEMENT_TIMEOUT_MS', 5000, 100, 600_000),
+  };
 }

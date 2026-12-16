@@ -5,6 +5,7 @@ metadata: { name: registry-config, labels: { app.kubernetes.io/name: registry } 
 data:
   PORT: "7104"
   DRAIN_MS: "5000"
+  DB_STATEMENT_TIMEOUT_MS: "5000"   # server cancels a statement after 5 s (SECURITY.md finding 4)
   LOG_LEVEL: "info"
   NODE_URLS: "storage-0=http://storage-0.storage.strata.svc.cluster.local:7103,storage-1=http://storage-1.storage.strata.svc.cluster.local:7103,storage-2=http://storage-2.storage.strata.svc.cluster.local:7103"
   REPLICATION_URL: "http://replication:7105"

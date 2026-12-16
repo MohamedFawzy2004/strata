@@ -94,7 +94,9 @@ describe('object IO', async () => {
   });
 
   test('digest mismatch, empty body, malformed id and missing credentials are rejected', async () => {
-    assert.equal((await put(app, '22', bytes, 'a'.repeat(64))).statusCode, 400);
+    const mismatch = await put(app, '22', bytes, 'a'.repeat(64));
+    assert.equal(mismatch.statusCode, 400);
+    assert.equal(mismatch.json().error.code, 'DIGEST_MISMATCH', 'the code says what failed (SECURITY.md finding 6)');
     assert.equal((await put(app, '..%2Fetc', bytes)).statusCode, 400);
     assert.equal((await put(app, '12ab', bytes)).statusCode, 400);
     assert.equal((await put(app, '0', bytes)).statusCode, 400);

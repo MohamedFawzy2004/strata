@@ -5,6 +5,7 @@ metadata: { name: metadata-config, labels: { app.kubernetes.io/name: metadata } 
 data:
   PORT: "7102"
   DRAIN_MS: "5000"
+  DB_STATEMENT_TIMEOUT_MS: "5000"   # server cancels a statement after 5 s (SECURITY.md finding 4)
   LOG_LEVEL: "info"
   AUTH_URL: "http://auth:7101"
   REGISTRY_URL: "http://registry:7104"
