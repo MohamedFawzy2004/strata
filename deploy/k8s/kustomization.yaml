@@ -1,13 +1,31 @@
 # kubectl apply -k deploy/k8s   (after: node scripts/k8s-secrets.mjs | kubectl apply -f -)
 # 11 application pods: auth 2, metadata 2, registry 2, replication 2, storage 3 (+ 4 private databases).
+# Each service folder holds deployment.yaml, service.yaml, configmap.yaml and secret.yaml (template, not
+# listed here), plus database.yaml for the four services that own a PostgreSQL database.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: strata
 resources:
   - namespace.yaml
-  - postgres.yaml
-  - services.yaml
-  - storage.yaml
+  - auth/database.yaml
+  - auth/configmap.yaml
+  - auth/deployment.yaml
+  - auth/service.yaml
+  - metadata/database.yaml
+  - metadata/configmap.yaml
+  - metadata/deployment.yaml
+  - metadata/service.yaml
+  - registry/database.yaml
+  - registry/configmap.yaml
+  - registry/deployment.yaml
+  - registry/service.yaml
+  - replication/database.yaml
+  - replication/configmap.yaml
+  - replication/deployment.yaml
+  - replication/service.yaml
+  - storage/configmap.yaml
+  - storage/deployment.yaml
+  - storage/service.yaml
 images:
   - { name: strata/auth, newTag: dev }
   - { name: strata/metadata, newTag: dev }

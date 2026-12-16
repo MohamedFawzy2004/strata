@@ -5,7 +5,7 @@
 // The live drift check (regenerate OpenAPI from running services and diff) runs in stage 3.
 // Usage: node scripts/ci/check-manifests.mjs      exit 1 on any failure
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseAllDocuments } from 'yaml';
@@ -18,6 +18,16 @@ const check = (ok, what) => {
 };
 const render = (dir) => parseAllDocuments(execFileSync('kubectl', ['kustomize', join(root, dir)], { encoding: 'utf8' }))
   .map((d) => d.toJS()).filter(Boolean);
+
+// ---- per-service files (assignment section 8: deployment.yaml, service.yaml, configmap.yaml, secret.yaml) ----
+for (const svc of ['auth', 'metadata', 'registry', 'replication', 'storage']) {
+  const missing = ['deployment.yaml', 'service.yaml', 'configmap.yaml', 'secret.yaml'].filter((f) => !existsSync(join(root, 'deploy/k8s', svc, f)));
+  check(missing.length === 0, `deploy/k8s/${svc}: deployment, service, configmap and secret files present${missing.length ? ` (missing ${missing.join(', ')})` : ''}`);
+  const secrets = parseAllDocuments(readFileSync(join(root, 'deploy/k8s', svc, 'secret.yaml'), 'utf8')).map((d) => d.toJS()).filter(Boolean);
+  const values = secrets.flatMap((s) => Object.values(s.stringData ?? {}).concat(Object.values(s.data ?? {})));
+  check(secrets.every((s) => s.kind === 'Secret') && values.length > 0 && values.every((v) => /<[a-z_]+>/.test(String(v))),
+    `deploy/k8s/${svc}/secret.yaml is a template: every value holds a <placeholder>`);
+}
 
 // ---- application manifests ----
 const app = render('deploy/k8s');

@@ -1,0 +1,8 @@
+# registry: ClusterIP Service.
+apiVersion: v1
+kind: Service
+metadata: { name: registry, labels: { app.kubernetes.io/name: registry } }
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: registry }
+  ports: [{ name: http, port: 7104, targetPort: http }]

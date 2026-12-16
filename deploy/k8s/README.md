@@ -14,11 +14,17 @@ Namespace `strata`. 11 application pods plus 4 private databases:
 Files:
 
 - `namespace.yaml`: namespace with Pod Security `restricted` enforced.
-- `postgres.yaml`: the four databases (one per owning service, never shared).
-- `services.yaml`: the four Deployments, their ConfigMaps and ClusterIP Services.
-- `storage.yaml`: the Storage StatefulSet, ConfigMap and headless Service.
-- `kustomization.yaml`: applies the above and pins image tags.
-- `secrets.example.yaml`: the shape of the Secrets, placeholders only. Not applied.
+- `<service>/deployment.yaml`: the Deployment (two replicas); for `storage`, the StatefulSet (three pods,
+  one PVC each). The file keeps the name the assignment asks for.
+- `<service>/service.yaml`: the ClusterIP Service; for `storage`, a headless one (`clusterIP: None`) that
+  gives each node a stable DNS name.
+- `<service>/configmap.yaml`: plain settings.
+- `<service>/secret.yaml`: the shape of that service's Secrets, placeholders only. Not applied; see below.
+- `<service>/database.yaml`: the private PostgreSQL of auth, metadata, registry and replication.
+- `kustomization.yaml`: applies the above (not the Secret templates) and pins image tags.
+
+`node scripts/ci/check-manifests.mjs` fails if a service folder lacks one of the four files or a template
+holds anything but `<placeholder>` values.
 
 ## Secrets
 

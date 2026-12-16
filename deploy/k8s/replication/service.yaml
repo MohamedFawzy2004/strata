@@ -1,0 +1,8 @@
+# replication: ClusterIP Service.
+apiVersion: v1
+kind: Service
+metadata: { name: replication, labels: { app.kubernetes.io/name: replication } }
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: replication }
+  ports: [{ name: http, port: 7105, targetPort: http }]

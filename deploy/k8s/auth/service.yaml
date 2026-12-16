@@ -1,0 +1,8 @@
+# auth: ClusterIP Service.
+apiVersion: v1
+kind: Service
+metadata: { name: auth, labels: { app.kubernetes.io/name: auth } }
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: auth }
+  ports: [{ name: http, port: 7101, targetPort: http }]

@@ -4,7 +4,7 @@
 //   node scripts/k8s-secrets.mjs | kubectl apply -f -
 // Nothing is written to disk. Each Secret holds only what its owner needs (least privilege):
 // a service gets its own DATABASE_URL, its own STRATA_SELF_TOKEN and the tokens of the callers it accepts.
-// See deploy/k8s/secrets.example.yaml for the shape with placeholder values.
+// See deploy/k8s/<service>/secret.yaml for the shape with placeholder values.
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';

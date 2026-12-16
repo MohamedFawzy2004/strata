@@ -1,0 +1,8 @@
+# metadata: ClusterIP Service.
+apiVersion: v1
+kind: Service
+metadata: { name: metadata, labels: { app.kubernetes.io/name: metadata } }
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: metadata }
+  ports: [{ name: http, port: 7102, targetPort: http }]

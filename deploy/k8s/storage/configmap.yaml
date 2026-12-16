@@ -1,0 +1,11 @@
+# storage: ConfigMap with plain (non-secret) settings.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: storage-config, labels: { app.kubernetes.io/name: storage } }
+data:
+  PORT: "7103"
+  DATA_DIR: "/data"
+  REGISTRY_URL: "http://registry:7104"
+  HEARTBEAT_SECONDS: "5"
+  DRAIN_MS: "3000"
+  LOG_LEVEL: "info"

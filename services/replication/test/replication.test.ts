@@ -314,6 +314,22 @@ describe('repair priority', () => {
     assert.equal(await svc.scanInboxOnce(), 0, 'a repeated event still adds no work');
   });
 
+  test('a chunk with a waiting sweep task is promoted to the NodeDown repair, ahead of the sweep backlog', async () => {
+    for (let id = 3200; id < 3212; id++) {
+      await pool.query(`INSERT INTO replication_tasks (chunk_id, status, cause) VALUES ($1, 'PENDING', 'SWEEP')`, [id]);
+    }
+    seedFile(10, 130, 6); // chunk 131 lives on storage-1 and storage-2
+    await pool.query(`INSERT INTO replication_tasks (chunk_id, status, cause) VALUES (131, 'PENDING', 'SWEEP')`);
+    world.status.set('storage-2', 'DOWN');
+    await nodeDown('storage-2');
+    assert.equal(await svc.scanInboxOnce(), 4);
+    assert.equal(await svc.runTasksOnce(), 4, 'one claim batch');
+    const rows = await tasks();
+    const t131 = rows.find((t) => Number(t.chunk_id) === 131)!;
+    assert.deepEqual([t131.cause, t131.status], ['NODE_DOWN', 'SUCCEEDED'], JSON.stringify(t131));
+    assert.ok(rows.filter((t) => Number(t.chunk_id) >= 3200).every((t) => t.status === 'PENDING'), 'the sweep backlog waits');
+  });
+
   test('a NodeDown does not re-target an INTEGRITY task, which names the node with the bad copy', async () => {
     seedFile(9, 120, 6); // chunk 121 lives on storage-1 and storage-2
     await pool.query(`INSERT INTO replication_tasks (chunk_id, failed_node, status, cause) VALUES (121, 'storage-1', 'RETRY_WAIT', 'INTEGRITY')`);

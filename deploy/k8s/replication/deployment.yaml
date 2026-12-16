@@ -1,0 +1,35 @@
+# replication: Deployment with two Ready replicas. Probes: startup and liveness on /health, readiness on /ready
+# (own dependencies only). On SIGTERM /ready turns 503 for DRAIN_MS and responses carry Connection: close.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: replication
+  labels: { app.kubernetes.io/name: replication, app.kubernetes.io/component: service }
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  selector: { matchLabels: { app.kubernetes.io/name: replication } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: replication, app.kubernetes.io/component: service, app.kubernetes.io/part-of: strata }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "7105", prometheus.io/path: /metrics }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: replication
+          image: strata/replication:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: http, containerPort: 7105 }]
+          envFrom:
+            - configMapRef: { name: replication-config }
+            - secretRef: { name: replication-secrets }
+          resources: { requests: { cpu: 25m, memory: 80Mi }, limits: { cpu: 500m, memory: 256Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          startupProbe: { httpGet: { path: /health, port: http }, periodSeconds: 2, failureThreshold: 30 }
+          livenessProbe: { httpGet: { path: /health, port: http }, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3 }
+          readinessProbe: { httpGet: { path: /ready, port: http }, periodSeconds: 3, timeoutSeconds: 2, failureThreshold: 1 }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 16Mi } }]

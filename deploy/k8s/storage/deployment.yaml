@@ -1,17 +1,5 @@
-# Three Storage nodes: a StatefulSet gives each pod a stable ordinal name (storage-0..2), a stable DNS
-# name through the headless Service, and its own PVC (chunk files + SQLite catalog under /data).
-# NODE_ID is the pod name; BASE_URL is the ordinal DNS name that Registry's NODE_URLS allow-list expects.
-apiVersion: v1
-kind: ConfigMap
-metadata: { name: storage-config, labels: { app.kubernetes.io/name: storage } }
-data:
-  PORT: "7103"
-  DATA_DIR: "/data"
-  REGISTRY_URL: "http://registry:7104"
-  HEARTBEAT_SECONDS: "5"
-  DRAIN_MS: "3000"
-  LOG_LEVEL: "info"
----
+# storage: StatefulSet (3 pods, one PVC each: chunk files and SQLite catalog under /data). The file keeps the
+# assignment's name, deployment.yaml; a StatefulSet gives each node a stable name, DNS entry and volume.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -55,14 +43,3 @@ spec:
   volumeClaimTemplates:
     - metadata: { name: data }
       spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 512Mi } } }
----
-# Headless: gives storage-N.storage.strata.svc.cluster.local per pod. Not-ready pods keep their DNS
-# name so a restarting node can re-register under the same identity.
-apiVersion: v1
-kind: Service
-metadata: { name: storage, labels: { app.kubernetes.io/name: storage } }
-spec:
-  clusterIP: None
-  publishNotReadyAddresses: true
-  selector: { app.kubernetes.io/name: storage }
-  ports: [{ name: http, port: 7103, targetPort: http }]

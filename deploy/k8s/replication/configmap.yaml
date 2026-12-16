@@ -1,0 +1,10 @@
+# replication: ConfigMap with plain (non-secret) settings.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: replication-config, labels: { app.kubernetes.io/name: replication } }
+data:
+  PORT: "7105"
+  DRAIN_MS: "5000"
+  LOG_LEVEL: "info"
+  REGISTRY_URL: "http://registry:7104"
+  METADATA_URL: "http://metadata:7102"

@@ -1,0 +1,10 @@
+# storage: headless Service (type ClusterIP, clusterIP: None): stable per-pod DNS names storage-N.storage,
+# which Registry's NODE_URLS allow-list and Metadata use to reach a specific node. No load-balanced address is needed.
+apiVersion: v1
+kind: Service
+metadata: { name: storage, labels: { app.kubernetes.io/name: storage } }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app.kubernetes.io/name: storage }
+  ports: [{ name: http, port: 7103, targetPort: http }]

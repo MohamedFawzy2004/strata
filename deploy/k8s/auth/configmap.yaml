@@ -1,0 +1,8 @@
+# auth: ConfigMap with plain (non-secret) settings.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: auth-config, labels: { app.kubernetes.io/name: auth } }
+data:
+  PORT: "7101"
+  DRAIN_MS: "5000"
+  LOG_LEVEL: "info"
