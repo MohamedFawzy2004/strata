@@ -278,6 +278,23 @@ describe('repair priority', () => {
     assert.deepEqual(byCause('NODE_DOWN').map((t) => t.status), ['SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED'], 'event-driven repairs go first');
     assert.ok(byCause('SWEEP').every((t) => t.status === 'PENDING'), 'the sweep backlog waits');
   });
+
+  test('repairs for a node that is DOWN now go before a backlog left by a node that has returned', async () => {
+    // Found by the k8s gate (7f3da3a): after a cluster restart storage-1 was briefly DOWN, ~4,800 NODE_DOWN tasks were
+    // queued for it, and the storage-2 repairs queued later waited behind them although storage-1 was back UP.
+    for (let id = 3000; id < 3012; id++) {
+      await pool.query(`INSERT INTO replication_tasks (chunk_id, failed_node, status, cause) VALUES ($1, 'storage-1', 'PENDING', 'NODE_DOWN')`, [id]);
+    }
+    seedFile(7, 100, 6);
+    world.status.set('storage-2', 'DOWN'); // storage-1 stays UP: it has returned
+    await nodeDown('storage-2');
+    assert.equal(await svc.scanInboxOnce(), 4);
+    assert.equal(await svc.runTasksOnce(), 4, 'one claim batch');
+    const rows = await tasks();
+    const forNode = (n: number) => rows.filter((t) => Number(t.chunk_id) >= n && Number(t.chunk_id) < n + 20);
+    assert.deepEqual(forNode(100).map((t) => t.status), ['SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED'], 'the node that is down now goes first');
+    assert.ok(forNode(3000).every((t) => t.status === 'PENDING'), 'the returned node backlog waits');
+  });
 });
 
 describe('repair safety', () => {

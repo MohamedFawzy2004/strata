@@ -363,20 +363,25 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
 
   /**
    * Lease due tasks (short transaction, SKIP LOCKED), then run them outside any SQL transaction.
-   * Event-driven repairs (NODE_DOWN, INTEGRITY) are claimed before safety-sweep tasks, oldest first within each
-   * group: after a whole-cluster restart the sweep can queue a task for nearly every chunk, and a real node loss
-   * must not wait behind that backlog.
+   * Claim order (ADR 0013): event-driven repairs (NODE_DOWN, INTEGRITY) before safety-sweep tasks; then tasks whose
+   * failed node is DOWN right now before tasks whose failed node has returned; then oldest first. After a cluster
+   * restart a node can be DOWN for seconds and leave thousands of mostly satisfied tasks, and a real, ongoing node
+   * loss must not wait behind them. If the Registry cannot be reached the down list is empty (plain event/id order).
    */
   async function runTasksOnce(): Promise<number> {
+    const down = await nodes()
+      .then((all) => all.filter((n) => n.status === 'DOWN').map((n) => n.id))
+      .catch(() => [] as string[]);
     const claimed = await pool.query<TaskRow>(
       `UPDATE replication_tasks t SET status = 'RUNNING', attempts = attempts + 1, claim_token = gen_random_uuid(),
               lease_until = now() + make_interval(secs => $1), updated_at = now()
         WHERE t.id IN (SELECT id FROM replication_tasks
                         WHERE (status IN ('PENDING', 'RETRY_WAIT') AND next_run_at <= now())
                            OR (status = 'RUNNING' AND lease_until < now())
-                        ORDER BY (cause = 'SWEEP'), id LIMIT 4 FOR UPDATE SKIP LOCKED)
+                        ORDER BY (cause = 'SWEEP'), (failed_node = ANY($2::text[])) IS NOT TRUE, id
+                        LIMIT 4 FOR UPDATE SKIP LOCKED)
         RETURNING t.id, t.chunk_id, t.failed_node, t.attempts, t.claim_token, t.cause`,
-      [cfg.leaseSeconds],
+      [cfg.leaseSeconds, down],
     );
     await Promise.all(
       claimed.rows.map(async (t) => {

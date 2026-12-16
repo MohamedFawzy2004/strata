@@ -14,3 +14,5 @@
 | [0010](0010-cleanup-repair-fencing.md) | Fencing physical cleanup against concurrent repair |
 | [0011](0011-integrity-verdicts.md) | Evidence-based integrity verdicts and leased scan pages |
 | [0012](0012-release-bundles-and-rollback.md) | Release bundles by digest, staging and rollback in one job |
+| [0013](0013-repair-claim-order.md) | Repair claim order favours the failure that is still open |
+| [0014](0014-drain-closes-keep-alive.md) | Draining pods close keep-alive connections |
