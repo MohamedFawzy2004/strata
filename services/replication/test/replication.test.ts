@@ -261,6 +261,25 @@ describe('NodeDown event handling', () => {
   });
 });
 
+describe('repair priority', () => {
+  test('a backlog of safety-sweep tasks does not delay a NodeDown repair queued after it', async () => {
+    // Found by the k8s gate (e9ac490): after a whole-cluster restart the sweep queued ~4,000 tasks, and the
+    // storage-2 repairs queued minutes later waited behind them in id order.
+    for (let id = 2000; id < 2012; id++) {
+      await pool.query(`INSERT INTO replication_tasks (chunk_id, status, cause) VALUES ($1, 'PENDING', 'SWEEP')`, [id]);
+    }
+    seedFile(6, 90, 6);
+    world.status.set('storage-2', 'DOWN');
+    await nodeDown('storage-2');
+    assert.equal(await svc.scanInboxOnce(), 4);
+    assert.equal(await svc.runTasksOnce(), 4, 'one claim batch');
+    const rows = await tasks();
+    const byCause = (cause: string) => rows.filter((t) => t.cause === cause);
+    assert.deepEqual(byCause('NODE_DOWN').map((t) => t.status), ['SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED'], 'event-driven repairs go first');
+    assert.ok(byCause('SWEEP').every((t) => t.status === 'PENDING'), 'the sweep backlog waits');
+  });
+});
+
 describe('repair safety', () => {
   test('a corrupt only-source is never copied: NO_VALID_SOURCE, nothing written', async () => {
     const [id] = seedFile(2, 50, 1); // replicas storage-0, storage-1

@@ -361,7 +361,12 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
     return finish(t, 'RETRY_WAIT', { error: 'STALE_VERSION' });
   }
 
-  /** Lease due tasks (short transaction, SKIP LOCKED), then run them outside any SQL transaction. */
+  /**
+   * Lease due tasks (short transaction, SKIP LOCKED), then run them outside any SQL transaction.
+   * Event-driven repairs (NODE_DOWN, INTEGRITY) are claimed before safety-sweep tasks, oldest first within each
+   * group: after a whole-cluster restart the sweep can queue a task for nearly every chunk, and a real node loss
+   * must not wait behind that backlog.
+   */
   async function runTasksOnce(): Promise<number> {
     const claimed = await pool.query<TaskRow>(
       `UPDATE replication_tasks t SET status = 'RUNNING', attempts = attempts + 1, claim_token = gen_random_uuid(),
@@ -369,7 +374,7 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
         WHERE t.id IN (SELECT id FROM replication_tasks
                         WHERE (status IN ('PENDING', 'RETRY_WAIT') AND next_run_at <= now())
                            OR (status = 'RUNNING' AND lease_until < now())
-                        ORDER BY id LIMIT 4 FOR UPDATE SKIP LOCKED)
+                        ORDER BY (cause = 'SWEEP'), id LIMIT 4 FOR UPDATE SKIP LOCKED)
         RETURNING t.id, t.chunk_id, t.failed_node, t.attempts, t.claim_token, t.cause`,
       [cfg.leaseSeconds],
     );

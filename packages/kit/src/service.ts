@@ -54,6 +54,8 @@ export interface Service {
   /** preHandler: either an allowed internal caller or the operator. */
   requireCallerOrOperator(...allowed: string[]): (req: FastifyRequest) => Promise<void>;
   isDraining(): boolean;
+  /** Start draining: /ready turns 503 and responses carry Connection: close. Called by the SIGTERM handler. */
+  beginDrain(): void;
 }
 
 declare module 'fastify' {
@@ -153,6 +155,9 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
   app.addHook('onRequest', async (req, reply) => {
     req.strataStart = process.hrtime.bigint();
     reply.header('x-request-id', req.id);
+    // While draining, ask keep-alive clients to drop the socket after this response. Otherwise a pooled socket
+    // still points at this pod when app.close() ends the drain, and a request sent on it gets ECONNRESET.
+    if (draining) reply.header('connection', 'close');
     if (opts.acceptingTraffic && !opts.acceptingTraffic() && !OPS.has(req.url.split('?')[0]!)) {
       return reply.status(503).header('retry-after', '1').send(
         fail(opts.service, req.id, 'NOT_READY', 'Service is starting; schema migrations are not applied yet.'),
@@ -283,12 +288,15 @@ export async function createService(opts: ServiceOptions): Promise<Service> {
     name: opts.service,
     onClose: (fn) => void closers.push(fn),
     isDraining: () => draining,
+    beginDrain: () => {
+      draining = true;
+    },
     // HOST lets the local profile bind to loopback; containers keep the all-interfaces default.
     async listen(port, host = process.env.HOST || '0.0.0.0') {
       const address = await app.listen({ port, host });
       const shutdown = async (signal: string) => {
         if (draining) return;
-        draining = true;
+        service.beginDrain();
         app.log.info({ signal }, 'shutdown requested, draining');
         // DRAIN_MS (deployment setting) keeps serving with /ready 503 so the Service stops routing first.
         const drainMs = Number(process.env.DRAIN_MS ?? opts.drainMs ?? 0);
