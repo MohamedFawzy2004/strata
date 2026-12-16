@@ -117,7 +117,7 @@ jobs:
           npm run dev:db:up
           mkdir -p logs reports
           nohup node scripts/dev-up.mjs --ha > logs/dev-up.out 2>&1 &
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             n=0
             for p in 7101 7102 7104 7105 7106 7107 7110 7111 7112; do
               [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$p/ready")" = 200 ] && n=$((n+1))
@@ -258,8 +258,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          DRILL=""; [ "$MODE" = rollback-drill ] && DRILL="--unready metadata"
-          node scripts/ci/release.mjs render --lock release/images.lock.json --out .release/candidate --label "candidate $GITHUB_SHA ($MODE)" $DRILL
+          DRILL=(); [ "$MODE" = rollback-drill ] && DRILL=(--unready metadata)
+          node scripts/ci/release.mjs render --lock release/images.lock.json --out .release/candidate --label "candidate $GITHUB_SHA ($MODE)" "${DRILL[@]}"
           PREV=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
           if [ -n "$PREV" ]; then
             gh release download "$PREV" -p strata-bundle.tar.gz -p SHA256SUMS -D .release/prev
