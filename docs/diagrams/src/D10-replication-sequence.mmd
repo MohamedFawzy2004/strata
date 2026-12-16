@@ -15,9 +15,9 @@ sequenceDiagram
   loop fan-out, 100 chunks per page
     R->>M: GET /internal/chunks?node_id=storage-1&after_id=cursor (extension X01, reverse lookup)
     M-->>R: items + through_id + next_cursor
-    R->>RDB: INSERT replication_tasks (one active task per chunk), advance cursor
+    R->>RDB: INSERT replication_tasks (one active task per chunk, a newer NodeDown re-targets a waiting one), advance cursor
   end
-  R->>RDB: claim due tasks: RUNNING, claim_token, 30 s lease (FOR UPDATE SKIP LOCKED)
+  R->>RDB: claim 4 due tasks: events before SWEEP, failed node DOWN now first, then oldest (SKIP LOCKED, 30 s lease, claim_token)
   R->>M: GET /chunks/{id}/replicas
   M-->>R: {hash, size, version v, replicas}
   R->>Src: GET /objects/{id}
