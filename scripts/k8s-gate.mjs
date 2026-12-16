@@ -9,11 +9,16 @@
 //   node scripts/k8s-gate.mjs --steps inventory,flow,cleanup             (release smoke, CI stage 7)
 //   node scripts/k8s-gate.mjs --steps flow --state FILE                  (seed a file before a deployment)
 //   node scripts/k8s-gate.mjs --steps inventory,verify-seed --state FILE (that file is still byte-exact)
+//   node scripts/k8s-gate.mjs --steps restore,inventory                  (put the lab back after an interrupted run)
 // --state FILE keeps the seeded test account and file id between runs (a disposable test account; keep
-// the file outside Git). STRATA_PROBE_IMAGE overrides the probe pod's image (CI deploys by digest).
+// the file outside Git). Steps that use the test file (storage-loss, scaling, persistence, container-exit,
+// cleanup, verify-seed) need "flow" earlier in the same run or --state FILE from an earlier flow run.
+// STRATA_PROBE_IMAGE overrides the probe pod's image (CI deploys by digest).
 //
-// Faults are limited to this lab namespace: pod deletions, scaling and one database scaled to zero,
-// each restored before the next step. Exit code 1 if any check fails.
+// Faults are limited to this lab namespace: pod deletions, scaling, one database scaled to zero and chaos
+// rules. When the run ends, passed or failed, restoreLab() scales every workload back to its normal replica
+// count and clears chaos rules. A run killed with Ctrl+C skips that: run "--steps restore,inventory" then.
+// Exit code 1 if any check fails.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
@@ -163,6 +168,37 @@ const readyEndpoints = (svc) => kjson('get', 'endpointslices', '-l', `kubernetes
   .flatMap((s) => s.endpoints ?? []).filter((e) => e.conditions?.ready).length;
 const waitReady = (app, n, ms = 180_000) => until(`${app} ${n} Ready`, () => readyOf(app).length === n, ms, 1500);
 
+// The lab's normal shape. restoreLab() returns it there after any step, whether the step passed or aborted:
+// replica counts first (and waits for the scaled workloads, plus the Deployment that uses a scaled
+// database), then chaos rules cleared on every Storage node. Returns what it had to change.
+const NORMAL = {
+  Deployment: { auth: 2, metadata: 2, registry: 2, replication: 2 },
+  StatefulSet: { storage: 3, 'auth-db': 1, 'metadata-db': 1, 'registry-db': 1, 'replication-db': 1 },
+};
+function restoreLab() {
+  const changed = [];
+  for (const o of kjson('get', 'deployment,statefulset').items) {
+    const want = NORMAL[o.kind]?.[o.metadata.name];
+    if (want === undefined || o.spec.replicas === want) continue;
+    console.log(`  restore: ${o.kind.toLowerCase()}/${o.metadata.name} ${o.spec.replicas} -> ${want} replicas  ${stamp()}`);
+    k('scale', o.kind.toLowerCase(), o.metadata.name, `--replicas=${want}`);
+    changed.push(`${o.kind.toLowerCase()}/${o.metadata.name}`);
+  }
+  const wait = new Set(changed);
+  for (const c of changed) if (c.endsWith('-db')) wait.add(`deployment/${c.slice('statefulset/'.length, -'-db'.length)}`);
+  for (const c of wait) k('rollout', 'status', c, '--timeout=180s');
+  const chaos = inPod(`out(await Promise.all([0, 1, 2].map((i) => j(U.storage(i) + '/chaos', { method: 'DELETE', headers: OP })
+    .then((r) => (r.status === 200 ? r.body.data.disabled.length : 'HTTP ' + r.status), () => 'unreachable'))));`);
+  if (!chaos.every(Number.isInteger)) throw new Error(`chaos reset on storage-0..2 answered ${chaos.join('/')}`);
+  const rules = chaos.reduce((a, b) => a + b, 0);
+  if (rules) {
+    console.log(`  restore: ${rules} active chaos rule(s) disabled (${chaos.join('/')} on storage-0/1/2)  ${stamp()}`);
+    changed.push(`${rules} chaos rule(s)`);
+  }
+  return changed;
+}
+const NEEDS_FIXTURE = new Set(['storage-loss', 'scaling', 'persistence', 'container-exit', 'cleanup', 'verify-seed']);
+
 function ensureProbe() {
   const existing = pods().find((p) => p.metadata.name === 'strata-probe');
   if (existing && !existing.metadata.deletionTimestamp) return;
@@ -266,14 +302,14 @@ const STEP = {
       console.log(`  peak p95 business latency in the window: ${r1(v.p95 * 1000)} ms (increase() values are extrapolated by Prometheus)`);
       console.log(`  drill window ${new Date(tStart).toISOString()} .. ${new Date().toISOString()}`);
     } finally {
-      // restore the lab whatever happened: no chaos rules, three storage nodes
-      try { inPod(`out(await Promise.all([0, 1, 2].map(async (i) => (await j(U.storage(i) + '/chaos', { method: 'DELETE', headers: OP })).status)));`); } catch { /* a node may be absent */ }
-      if (kjson('get', 'statefulset', 'storage').spec.replicas !== 3) {
-        console.log(`  restoring storage to 3 replicas  ${stamp()}`);
-        k('scale', 'statefulset', 'storage', '--replicas=3');
-        await waitReady('storage', 3);
-      }
+      restoreLab(); // no chaos rules, three storage nodes, whatever happened above
     }
+  },
+
+  // Recovery after an interrupted run: back to the normal replica counts with no chaos rules.
+  async restore() {
+    const r = restoreLab();
+    check(true, r.length ? `lab restored: ${r.join(', ')}` : 'lab already in its normal shape: normal replica counts, no chaos rules');
   },
 
   async inventory() {
@@ -335,7 +371,6 @@ const STEP = {
 
   // A file seeded before a deployment (flow --state FILE) is still downloadable byte-exact.
   async ['verify-seed']() {
-    if (!S.fileId) throw new Error('verify-seed needs --state FILE written by an earlier "flow --state FILE" run');
     const d = downloadSha();
     const m = manifest();
     check(d.status === 200 && d.sha === FIXTURE_SHA && m.length === 6 && m.every((c) => c.replicas.length === 2),
@@ -378,7 +413,7 @@ const STEP = {
     const victims = ['metadata-db-0', 'storage-0', 'storage-1', 'storage-2'];
     const uid = () => Object.fromEntries(pods().filter((p) => victims.includes(p.metadata.name)).map((p) => [p.metadata.name, p.metadata.uid]));
     const pvcUid = () => Object.fromEntries(kjson('get', 'pvc').items.map((p) => [p.metadata.name, p.metadata.uid]));
-    const [uidBefore, pvcBefore] = [uid(), pvcUid()];
+    const [uidBefore, pvcBefore, manifestBefore] = [uid(), pvcUid(), manifest()];
     console.log(`  deleting ${victims.join(', ')}  ${stamp()}`);
     k('delete', 'pod', ...victims, '--wait=true');
     await waitReady('metadata-db', 1);
@@ -391,7 +426,7 @@ const STEP = {
     const after = await nodes();
     check(after.every((n) => n.epoch > before.find((b) => b.id === n.id).epoch), `storage nodes re-registered with new epochs (${after.map((n) => `${n.id}:${before.find((b) => b.id === n.id).epoch}->${n.epoch}`).join(' ')})`);
     const m = manifest();
-    check(JSON.stringify(m) === JSON.stringify(S.chunks), 'Metadata database survived its pod restart: manifest unchanged');
+    check(JSON.stringify(m) === JSON.stringify(manifestBefore), 'Metadata database survived its pod restart: manifest unchanged');
     const d = downloadSha();
     check(d.status === 200 && d.sha === FIXTURE_SHA, `chunks survived Storage pod restarts (PVCs): download sha256 matches (${d.status})`);
   },
@@ -477,11 +512,25 @@ ensureProbe();
 try {
   for (const s of STEPS) {
     console.log(`\n## ${s}  ${stamp()}`);
+    if (!STEP[s]) throw new Error(`unknown step "${s}"`);
+    if (NEEDS_FIXTURE.has(s) && !S.fileId) {
+      throw new Error(`${s} needs the test file from "flow": add flow before it in --steps, or pass --state FILE written by an earlier "flow --state FILE" run`);
+    }
     await STEP[s]();
   }
 } catch (e) {
   check(false, `step aborted: ${e.message.split('\n')[0]}`);
 } finally {
+  console.log(`\n## restore  ${stamp()}`);
+  try {
+    const failedBefore = results.some((r) => !r.ok);
+    const r = restoreLab();
+    // a step that passed must leave the lab as it found it; after a failure, putting it back is the job
+    if (r.length) check(failedBefore, `${failedBefore ? 'after the failure' : 'a passing step left the lab changed'}: restored ${r.join(', ')}`);
+    else console.log('  lab in its normal shape: normal replica counts, no chaos rules');
+  } catch (e) {
+    check(false, `restoring the lab failed: ${e.message.split('\n')[0]}; run "node scripts/k8s-gate.mjs --steps restore,inventory"`);
+  }
   try { k('delete', 'pod', 'strata-probe', '--wait=false'); } catch { /* best effort */ }
   if (STATE && S.fileId) writeFileSync(STATE, JSON.stringify({ email: S.email, password: S.password, fileId: S.fileId, chunks: S.chunks }), { mode: 0o600 });
 }

@@ -23,11 +23,13 @@ What to watch: `strata_under_replicated_chunks` goes up, then back to 0, and Rep
 ## Lose a Storage pod (Minikube)
 
 ```sh
-node scripts/k8s-gate.mjs --steps storage-loss
+node scripts/k8s-gate.mjs --steps flow,storage-loss
 ```
 
-Same checks, run inside the cluster. The StatefulSet recreates the pod with its PVC, and one DOWN
-transition is recorded even though two Registry pods are sweeping.
+Same checks, run inside the cluster (`flow` uploads the test file the drill follows). The StatefulSet
+recreates the pod with its PVC, and one DOWN transition is recorded even though two Registry pods are
+sweeping. When the run ends, passed or failed, the gate scales every workload back to its normal count and
+disables chaos rules; after a Ctrl+C, run `node scripts/k8s-gate.mjs --steps restore,inventory`.
 
 ## Break one service's database (local)
 
