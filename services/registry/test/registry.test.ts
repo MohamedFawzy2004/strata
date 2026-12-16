@@ -39,15 +39,20 @@ await new Promise<void>((r) => receiver.listen(0, '127.0.0.1', r));
 const receiverPort = (receiver.address() as { port: number }).port;
 
 const db = await freshDatabase('registry', 'unit');
+// Each node's derived host resolves to the address its requests come from (inject uses 127.0.0.1);
+// s3 does not resolve, like a pod not yet published in the headless Service.
+const addresses: Record<string, string[]> = { s0: ['127.0.0.1'], s1: ['127.0.0.1'], s2: ['127.0.0.1'] };
+const resolveNode = async (host: string) => addresses[host] ?? Promise.reject(new Error(`getaddrinfo ENOTFOUND ${host}`));
 const cfg = loadConfig({
   DATABASE_URL: db.url,
-  NODE_URLS: 'storage-0=http://s0:7103,storage-1=http://s1:7103,storage-2=http://s2:7103',
+  NODE_URLS: 'storage-0=http://s0:7103,storage-1=http://s1:7103,storage-2=http://s2:7103,storage-3=http://s3:7103',
   REPLICATION_URL: `http://127.0.0.1:${receiverPort}`,
   STRATA_SELF_TOKEN: SELF,
   STRATA_CALLER_TOKENS: `storage=${STORAGE},metadata=${META}`,
   OPERATOR_TOKEN: OPERATOR,
   LOG_LEVEL: 'silent',
 });
+cfg.resolveNode = resolveNode;
 const pool = new pg.Pool({ connectionString: db.url, max: 5 });
 const state = new PgState(pool, MIGRATIONS, 7104);
 const reg = await buildApp(cfg, pool, state);
@@ -96,6 +101,37 @@ describe('registration', () => {
     assert.equal(wrongCaller.statusCode, 403);
     const noCreds = await app.inject({ url: '/nodes' });
     assert.equal(noCreds.statusCode, 403);
+  });
+
+  // SECURITY.md finding 3: all Storage pods share one caller token, so the token alone cannot tell
+  // storage-0 from storage-1. The source address can: each node's derived host resolves to its own pod IP.
+  test('a node registers and heartbeats only from the address its own host resolves to', async () => {
+    const foreign = '10.244.0.99';
+    const spoof = await app.inject({
+      method: 'POST', url: '/nodes/register', headers: asStorage, remoteAddress: foreign,
+      payload: { node_id: 'storage-1', boot_id: randomUUID() },
+    });
+    assert.equal(spoof.statusCode, 403);
+    assert.equal(spoof.json().error.code, 'IDENTITY_MISMATCH');
+
+    const { res, epoch, bootId } = await register('storage-1');
+    assert.equal(res.statusCode, 200);
+    const spoofBeat = await app.inject({
+      method: 'POST', url: '/nodes/storage-1/heartbeat', headers: asStorage, remoteAddress: foreign,
+      payload: { epoch, seq: 1, boot_id: bootId },
+    });
+    assert.equal(spoofBeat.statusCode, 403);
+    assert.equal(spoofBeat.json().error.code, 'IDENTITY_MISMATCH');
+    // the real node is unaffected: same epoch, and its own heartbeat (IPv4-mapped form) is accepted
+    const own = await app.inject({
+      method: 'POST', url: '/nodes/storage-1/heartbeat', headers: asStorage, remoteAddress: '::ffff:127.0.0.1',
+      payload: { epoch, seq: 1, boot_id: bootId },
+    });
+    assert.equal(own.statusCode, 200);
+
+    const unresolved = await register('storage-3');
+    assert.equal(unresolved.res.statusCode, 503);
+    assert.equal(unresolved.res.json().error.code, 'IDENTITY_UNRESOLVED');
   });
 });
 

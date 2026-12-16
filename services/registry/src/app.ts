@@ -1,4 +1,5 @@
 // Node Registry: storage membership, heartbeat fencing, failure detection and the NodeDown outbox.
+import { lookup } from 'node:dns/promises';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import {
@@ -20,7 +21,11 @@ export interface RegistryConfig {
   callerTokens: Map<string, string>;
   operatorToken: string;
   readySentinel?: string;
+  /** Addresses a node's derived host resolves to; requests for that node must come from one of them. */
+  resolveNode: (host: string) => Promise<string[]>;
 }
+
+const resolveByDns = async (host: string) => (await lookup(host, { all: true })).map((a) => a.address);
 
 export function loadConfig(env: NodeJS.ProcessEnv): RegistryConfig {
   const nodeUrls = new Map<string, string>();
@@ -44,6 +49,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): RegistryConfig {
     callerTokens: callerTokens(env),
     operatorToken: secret(env, 'OPERATOR_TOKEN'),
     readySentinel: env.READY_SENTINEL,
+    resolveNode: resolveByDns,
   };
 }
 
@@ -94,6 +100,23 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
   const deliveries = metrics.counter('strata_outbox_deliveries_total', 'NodeDown delivery attempts.', ['result']);
   const heartbeats = metrics.counter('strata_heartbeats_total', 'Heartbeats by outcome.', ['result']);
 
+  // Every Storage pod holds the same caller token, so the token cannot tell storage-0 from storage-1
+  // (SECURITY.md finding 3). The source address can: a node's derived host (storage-N.storage in
+  // Kubernetes, 127.0.0.1 locally) resolves to that one pod, and pod-to-pod traffic keeps its source IP.
+  async function requireOwnAddress(nodeId: string, url: string, remote: string, log: { warn: (o: object, m: string) => void }) {
+    let addresses: string[];
+    try {
+      addresses = await cfg.resolveNode(new URL(url).hostname);
+    } catch {
+      throw new AppError(503, 'IDENTITY_UNRESOLVED', 'The address of this node cannot be resolved yet; retry.');
+    }
+    const from = remote.replace(/^::ffff:/, '');
+    if (!addresses.some((a) => a.replace(/^::ffff:/, '') === from)) {
+      log.warn({ node_id: nodeId, from, resolved: addresses }, 'node request from a foreign address rejected');
+      throw new AppError(403, 'IDENTITY_MISMATCH', `Requests for ${nodeId} must come from its own address.`);
+    }
+  }
+
   app.post(
     '/nodes/register',
     {
@@ -118,7 +141,7 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
             type: 'object',
             properties: { node_id: { type: 'string' }, epoch: { type: 'integer' }, status: { type: 'string' }, heartbeat_seconds: { type: 'integer' }, node_down_seconds: { type: 'integer' } },
           }),
-          400: errorSchema, 403: errorSchema,
+          400: errorSchema, 403: errorSchema, 503: errorSchema,
         },
       },
     },
@@ -129,6 +152,7 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
       if (body.base_url && body.base_url.replace(/\/$/, '') !== url) {
         throw new AppError(403, 'IDENTITY_MISMATCH', 'base_url does not match the address derived for this node.');
       }
+      await requireOwnAddress(body.node_id, url, req.ip, req.log);
       const res = await pool.query<{ epoch: string }>(
         `INSERT INTO nodes (id, name, base_url, status, boot_id, used_bytes, last_seen)
          VALUES ($1, $1, $2, 'UP', $3, $4, now())
@@ -169,13 +193,16 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
         },
         response: {
           200: successSchema({ type: 'object', properties: { node_id: { type: 'string' }, last_seen: { type: 'string' }, status: { type: 'string' } } }),
-          404: errorSchema, 409: errorSchema,
+          403: errorSchema, 404: errorSchema, 409: errorSchema, 503: errorSchema,
         },
       },
     },
     async (req) => {
       const { id } = req.params as { id: string };
       const b = req.body as { epoch: number; seq: number; boot_id: string; used_bytes?: number };
+      const url = cfg.nodeUrls.get(id);
+      if (!url) throw errors.notFound('Node is not registered.');
+      await requireOwnAddress(id, url, req.ip, req.log);
       const res = await pool.query<{ last_seen: Date }>(
         `UPDATE nodes SET last_seen = now(), seq = $4, used_bytes = COALESCE($5, used_bytes)
           WHERE id = $1 AND epoch = $2 AND boot_id = $3 AND seq < $4 AND status = 'UP'
