@@ -16,8 +16,10 @@ Files:
 - `namespace.yaml`: namespace with Pod Security `restricted` enforced.
 - `<service>/deployment.yaml`: the Deployment (two replicas); for `storage`, the StatefulSet (three pods,
   one PVC each). The file keeps the name the assignment asks for.
-- `<service>/service.yaml`: the ClusterIP Service; for `storage`, a headless one (`clusterIP: None`) that
-  gives each node a stable DNS name.
+- `<service>/service.yaml`: the ClusterIP Service; for `storage`, a headless one (`type: ClusterIP` with
+  `clusterIP: None`) that gives each node a stable DNS name. A StatefulSet needs this governing Service for
+  its `storage-N.storage` names; Metadata and the Registry address one node at a time, so a load-balanced
+  virtual IP would have no user.
 - `<service>/configmap.yaml`: plain settings.
 - `<service>/secret.yaml`: the shape of that service's Secrets, placeholders only. Not applied; see below.
 - `<service>/database.yaml`: the private PostgreSQL of auth, metadata, registry and replication.
