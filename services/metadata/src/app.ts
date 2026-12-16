@@ -224,7 +224,7 @@ export async function buildApp(cfg: MetadataConfig, pool: pg.Pool, state: PgStat
     )).rows[0]!.id;
     let targets: string[];
     try {
-      targets = await planChunk(peers, Number(chunkId), bytes.length, chunkNo, requestId);
+      targets = await planChunk(peers, Number(chunkId), bytes.length, requestId);
     } catch (err) {
       throw asAppError(err, 'PLACEMENT_UNAVAILABLE');
     }

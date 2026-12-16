@@ -208,7 +208,7 @@
       "method": "POST",
       "path": "/replication/plan",
       "caller": "metadata",
-      "expected": "chunk_id, size, optional chunk_no → 200 target_nodes",
+      "expected": "chunk_id, size → 200 target_nodes",
       "invariant": "Pick two distinct UP nodes or return 503."
     },
     {

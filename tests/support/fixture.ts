@@ -16,10 +16,10 @@ export function fixtureBytes(): Buffer {
 }
 
 const node = (i: number) => `storage-${i % 3}`;
-/** Expected placement with all three nodes UP: chunk n -> (n mod 3, n+1 mod 3). */
+/** Expected placement with all three nodes UP: chunk id k -> (k mod 3, k+1 mod 3), sorted. */
+export const placementOf = (chunkId: number) => [node(chunkId), node(chunkId + 1)].sort();
 export const expectedChunks = (sample: Buffer) =>
   Array.from({ length: 6 }, (_, n) => {
     const bytes = sample.subarray(n * UNIT, (n + 1) * UNIT);
-    const initial = [node(n), node(n + 1)];
-    return { chunk_no: n, bytes: bytes.length, sha256: sha256(bytes), initial, needsRepairOn2Loss: initial.includes('storage-2') };
+    return { chunk_no: n, bytes: bytes.length, sha256: sha256(bytes) };
   });

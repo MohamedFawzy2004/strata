@@ -65,10 +65,10 @@ const fake = createServer((req: IncomingMessage, res) => {
       return send(res, 200, { nodes: NODES.map((id) => ({ id, status: world.status.get(id), base_url: `${base}/s/${id}` })) });
     }
     if (url.pathname === '/replication/plan') {
-      const { chunk_no } = JSON.parse(body.toString()) as { chunk_no: number };
+      const { chunk_id } = JSON.parse(body.toString()) as { chunk_id: number };
       const up = NODES.filter((n) => world.status.get(n) === 'UP');
       if (up.length < 2) return send(res, 503, { code: 'INSUFFICIENT_NODES', message: 'too few' });
-      return send(res, 200, { target_nodes: [up[chunk_no % up.length], up[(chunk_no + 1) % up.length]] });
+      return send(res, 200, { target_nodes: [up[chunk_id % up.length], up[(chunk_id + 1) % up.length]] });
     }
     if (url.pathname === '/integrity/check') {
       world.integrityRequests.push(JSON.parse(body.toString()));

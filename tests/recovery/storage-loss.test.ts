@@ -8,17 +8,17 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expectedChunks, FIXTURE_SHA256, fixtureBytes } from '../support/fixture.ts';
+import { FIXTURE_SHA256, fixtureBytes, placementOf } from '../support/fixture.ts';
 import { asMetadata, download, json, newUser, operator, requireProfile, upload, URLS, waitUntil } from '../support/live.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const pidFile = join(root, 'logs', 'dev-pids.json');
 const sample = fixtureBytes();
-const expected = expectedChunks(sample);
 const timeline: Record<string, number | string> = {};
 let user: Awaited<ReturnType<typeof newUser>>;
 let fileId: number;
 let chunkIds: number[] = [];
+let onTwo: number[] = []; // chunks placed with a copy on storage-2
 let killedAt = 0;
 
 const nodeStatus = async (id: string) =>
@@ -33,7 +33,8 @@ before(async () => {
   fileId = up.body.data.file_id;
   const list = await manifest();
   chunkIds = list.map((c) => c.chunk_id);
-  for (const [i, c] of list.entries()) assert.deepEqual([...c.replicas].sort(), [...expected[i]!.initial].sort());
+  for (const c of list) assert.deepEqual([...c.replicas].sort(), placementOf(c.chunk_id));
+  onTwo = chunkIds.filter((id) => placementOf(id).includes('storage-2'));
 });
 
 after(() => console.log(`RECOVERY_TIMELINE ${JSON.stringify(timeline)}`));
@@ -66,7 +67,7 @@ describe('storage-2 loss and recovery', () => {
     assert.ok(sinceKill >= 10 && sinceKill <= 17.5, `DOWN ${sinceKill}s after the kill (15 s minus up to one 5 s interval, plus sweep)`);
   });
 
-  test('exactly 4 NODE_DOWN repairs for this file; every chunk ends on (storage-0, storage-1)', async () => {
+  test('one NODE_DOWN repair per chunk that had a copy on storage-2 (4 of 6); every chunk ends on (storage-0, storage-1)', async () => {
     await waitUntil('all chunks repaired', async () => {
       const list = await manifest();
       return list.every((c) => [...c.replicas].sort().join() === 'storage-0,storage-1');
@@ -75,11 +76,11 @@ describe('storage-2 loss and recovery', () => {
     const res = await json(`${URLS.replication}/replication/tasks?limit=200`, { headers: operator() });
     const mine = res.body.data.tasks.filter((t: { chunk_id: number }) => chunkIds.includes(t.chunk_id));
     timeline.tasks_for_file = mine.length;
-    assert.equal(mine.length, 4, JSON.stringify(mine));
+    assert.equal(mine.length, onTwo.length, JSON.stringify(mine));
     assert.ok(mine.every((t: { status: string; cause: string; failed_node: string }) =>
       t.status === 'SUCCEEDED' && t.cause === 'NODE_DOWN' && t.failed_node === 'storage-2'));
-    const repairedNos = mine.map((t: { chunk_id: number }) => chunkIds.indexOf(t.chunk_id)).sort();
-    assert.deepEqual(repairedNos, expected.filter((c) => c.needsRepairOn2Loss).map((c) => c.chunk_no), 'chunks 1, 2, 4, 5');
+    const repaired = mine.map((t: { chunk_id: number }) => t.chunk_id).sort((a: number, b: number) => a - b);
+    assert.deepEqual(repaired, [...onTwo].sort((a, b) => a - b), 'exactly the chunks that had a copy on storage-2');
   });
 
   test('the file downloads byte-exact while storage-2 is still down', async () => {
@@ -101,7 +102,7 @@ describe('storage-2 loss and recovery', () => {
     }, 30_000);
     timeline.epoch_after = back.epoch;
     assert.ok(back.epoch > Number(timeline.epoch_before), 'rejoined with a higher epoch');
-    const stale = expected.filter((c) => c.needsRepairOn2Loss).map((c) => chunkIds[c.chunk_no]!);
+    const stale = onTwo;
     await waitUntil('stale copies on storage-2 removed', async () => {
       const codes = await Promise.all(stale.map((id) => fetch(`${URLS.storage[2]}/objects/${id}`, { headers: asMetadata() }).then((r) => r.status)));
       return codes.every((c) => c === 404);

@@ -4,7 +4,7 @@
 import { before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { expectedChunks, FIXTURE_BYTES, FIXTURE_SHA256, fixtureBytes } from '../support/fixture.ts';
+import { expectedChunks, FIXTURE_BYTES, FIXTURE_SHA256, fixtureBytes, placementOf } from '../support/fixture.ts';
 import { asMetadata, asStorage, download, json, newUser, operator, post, requireProfile, upload, URLS, waitUntil } from '../support/live.ts';
 
 const sample = fixtureBytes();
@@ -75,21 +75,24 @@ describe('fixture upload, manifest and download (B05-B08, B21)', () => {
     fileId = d.file_id;
   });
 
-  test('manifest: chunk hashes match the oracle; placement (n, n+1 mod 3); 12 locations, 4 per node', async () => {
+  test('manifest: chunk hashes match the oracle; placement (chunk_id, chunk_id+1 mod 3); 12 locations', async () => {
     const res = await json(`${URLS.metadata}/files/${fileId}`, { headers: alice.auth });
     assert.equal(res.status, 200);
-    const list = res.body.data.chunk_list as Array<{ chunk_no: number; size: number; hash: string; replicas: string[] }>;
+    const list = res.body.data.chunk_list as Array<{ chunk_id: number; chunk_no: number; size: number; hash: string; replicas: string[] }>;
     assert.equal(list.length, 6);
     const perNode: Record<string, number> = {};
+    const wantPerNode: Record<string, number> = {};
     for (const [i, c] of list.entries()) {
       assert.equal(c.chunk_no, i);
       assert.equal(c.size, expected[i]!.bytes);
       assert.equal(c.hash, expected[i]!.sha256, `chunk ${i} hash`);
-      assert.deepEqual([...c.replicas].sort(), [...expected[i]!.initial].sort(), `chunk ${i} placement`);
+      assert.deepEqual([...c.replicas].sort(), placementOf(c.chunk_id), `chunk ${i} (id ${c.chunk_id}) placement`);
       for (const r of c.replicas) perNode[r] = (perNode[r] ?? 0) + 1;
+      for (const r of placementOf(c.chunk_id)) wantPerNode[r] = (wantPerNode[r] ?? 0) + 1;
     }
     assert.equal(Object.values(perNode).reduce((a, b) => a + b, 0), 12);
-    assert.deepEqual(perNode, { 'storage-0': 4, 'storage-1': 4, 'storage-2': 4 });
+    assert.deepEqual(perNode, wantPerNode);
+    assert.equal(Object.keys(perNode).length, 3, 'the file uses all three nodes');
   });
 
   test('every replica physically holds the verified bytes on its node', async () => {
@@ -182,16 +185,20 @@ describe('storage objects and chaos (B12-B17)', () => {
 
 describe('no readable replica (B08 negative)', () => {
   test('both replicas failing gives a controlled 503 before any bytes are sent', async () => {
-    const res = await upload(Buffer.from('one chunk on storage-0 and storage-1'), 'one.txt', alice.auth);
+    const res = await upload(Buffer.from('one chunk, two replicas'), 'one.txt', alice.auth);
     const id = res.body.data.file_id;
-    for (const i of [0, 1]) assert.equal((await post(`${URLS.storage[i]}/chaos/error-rate`, { probability: 1, ttl_s: 30 }, operator())).status, 200);
+    // fail exactly the two nodes that hold this chunk (placement depends on its chunk_id)
+    const man = await json(`${URLS.metadata}/files/${id}`, { headers: alice.auth });
+    const holders = (man.body.data.chunk_list[0].replicas as string[]).map((n) => Number(n.slice('storage-'.length)));
+    assert.equal(holders.length, 2);
+    for (const i of holders) assert.equal((await post(`${URLS.storage[i]}/chaos/error-rate`, { probability: 1, ttl_s: 30 }, operator())).status, 200);
     try {
       const dl = await json(`${URLS.metadata}/files/${id}/download`, { headers: alice.auth });
       assert.equal(dl.status, 503);
       assert.equal(dl.body.error.code, 'NO_READABLE_REPLICA');
       assert.equal(dl.headers.get('content-type')?.startsWith('application/json'), true, 'an envelope, not a truncated octet stream');
     } finally {
-      for (const i of [0, 1]) await json(`${URLS.storage[i]}/chaos`, { method: 'DELETE', headers: operator() });
+      for (const i of holders) await json(`${URLS.storage[i]}/chaos`, { method: 'DELETE', headers: operator() });
     }
     const healed = await download(id, alice.auth);
     assert.equal(healed.status, 200);

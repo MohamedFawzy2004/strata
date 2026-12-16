@@ -202,14 +202,28 @@ const nodeDown = (node_id: string, event_id = randomUUID(), failure_epoch = 1) =
   app.inject({ method: 'POST', url: '/replication/node-down', headers: registryCaller, payload: { event_id, node_id, failure_epoch } });
 
 describe('placement', () => {
-  test('rotates by chunk_no over sorted UP nodes and returns RF distinct nodes', async () => {
-    const plan = async (chunk_no: number) =>
-      (await app.inject({ method: 'POST', url: '/replication/plan', headers: metadataCaller, payload: { chunk_id: 100 + chunk_no, size: 10, chunk_no } })).json().data.target_nodes;
-    assert.deepEqual(await plan(0), ['storage-0', 'storage-1']);
-    assert.deepEqual(await plan(1), ['storage-1', 'storage-2']);
-    assert.deepEqual(await plan(2), ['storage-2', 'storage-0']);
+  test('rotates by chunk_id over sorted UP nodes and returns RF distinct nodes', async () => {
+    const plan = async (chunk_id: number) =>
+      (await app.inject({ method: 'POST', url: '/replication/plan', headers: metadataCaller, payload: { chunk_id, size: 10 } })).json().data.target_nodes;
+    assert.deepEqual(await plan(99), ['storage-0', 'storage-1']);
+    assert.deepEqual(await plan(100), ['storage-1', 'storage-2']);
+    assert.deepEqual(await plan(101), ['storage-2', 'storage-0']);
     world.status.set('storage-2', 'DOWN');
-    assert.deepEqual(await plan(2), ['storage-0', 'storage-1'], 'DOWN nodes are never chosen');
+    assert.deepEqual(await plan(101), ['storage-1', 'storage-0'], 'DOWN nodes are never chosen');
+    world.status.set('storage-2', 'UP');
+  });
+
+  // Found on the lab: rotating by chunk_no put every file's first chunk on storage-0 and storage-1, so a
+  // workload of single-chunk files left storage-2 nearly empty (27 of ~2930 replicas in one drill).
+  test('single-chunk files spread evenly: consecutive chunk ids start on different nodes', async () => {
+    const counts: Record<string, number> = { 'storage-0': 0, 'storage-1': 0, 'storage-2': 0 };
+    for (let id = 300; id < 330; id++) {
+      const res = await app.inject({ method: 'POST', url: '/replication/plan', headers: metadataCaller, payload: { chunk_id: id, size: 10 } });
+      for (const n of res.json().data.target_nodes as string[]) counts[n]!++;
+    }
+    assert.deepEqual(counts, { 'storage-0': 20, 'storage-1': 20, 'storage-2': 20 });
+    const old = await app.inject({ method: 'POST', url: '/replication/plan', headers: metadataCaller, payload: { chunk_id: 1, size: 10, chunk_no: 0 } });
+    assert.equal(old.statusCode, 400, 'chunk_no is no longer part of the plan request');
   });
 
   test('fewer UP nodes than RF is 503 INSUFFICIENT_NODES; only Metadata may plan', async () => {

@@ -230,7 +230,7 @@
     },
     "/replication/plan": {
       "post": {
-        "summary": "Choose RF distinct UP nodes for a chunk (rotation by chunk_no, or chunk_id when chunk_no is absent).",
+        "summary": "Choose RF distinct UP nodes for a chunk: sorted UP nodes, starting at chunk_id mod N.",
         "tags": [
           "replication"
         ],
@@ -254,10 +254,6 @@
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 1048576
-                  },
-                  "chunk_no": {
-                    "type": "integer",
-                    "minimum": 0
                   }
                 }
               },

@@ -376,7 +376,7 @@ describe('Registry B18-B20', () => {
 
 describe('Replication B21-B24', () => {
   test('plan: 200 with two distinct UP targets, size bounds 400, anonymous 403', async () => {
-    const plan = await call('replication', 'POST', '/replication/plan', '/replication/plan', { headers: asMetadata(), json: { chunk_id: 1, size: 1048576, chunk_no: 0 } });
+    const plan = await call('replication', 'POST', '/replication/plan', '/replication/plan', { headers: asMetadata(), json: { chunk_id: 1, size: 1048576 } });
     assert.equal(plan.status, 200);
     assert.equal(new Set(plan.body.data.target_nodes).size, 2);
     assert.equal((await call('replication', 'POST', '/replication/plan', '/replication/plan', { headers: asMetadata(), json: { chunk_id: 1, size: 1048577 } })).status, 400);

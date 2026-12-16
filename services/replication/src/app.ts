@@ -101,14 +101,13 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
       preHandler: svc.requireCaller('metadata'),
       schema: {
         tags: ['replication'],
-        summary: 'Choose RF distinct UP nodes for a chunk (rotation by chunk_no, or chunk_id when chunk_no is absent).',
+        summary: 'Choose RF distinct UP nodes for a chunk: sorted UP nodes, starting at chunk_id mod N.',
         security: [{ internalCaller: [] }],
         body: {
           type: 'object', additionalProperties: false, required: ['chunk_id', 'size'],
           properties: {
             chunk_id: { type: 'integer', minimum: 1 },
             size: { type: 'integer', minimum: 1, maximum: 1048576 },
-            chunk_no: { type: 'integer', minimum: 0 },
           },
           examples: [{ chunk_id: 21, size: 1048576 }],
         },
@@ -119,7 +118,7 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
       },
     },
     async (req) => {
-      const b = req.body as { chunk_id: number; size: number; chunk_no?: number };
+      const b = req.body as { chunk_id: number; size: number };
       let up: NodeInfo[];
       try {
         up = (await nodes(req.id)).filter((n) => n.status === 'UP');
@@ -130,8 +129,10 @@ export async function buildApp(cfg: ReplicationConfig, pool: pg.Pool, state: PgS
       if (up.length < factor) {
         throw errors.unavailable('INSUFFICIENT_NODES', `${factor} healthy storage nodes are required.`, { required: factor, available: up.length });
       }
-      const seed = b.chunk_no ?? b.chunk_id;
-      const target_nodes = Array.from({ length: factor }, (_, i) => up[(seed + i) % up.length]!.id);
+      // Rotate by chunk_id. Ids are sequential, so one file's chunks still rotate across the nodes and
+      // consecutive files start on different nodes. (Rotating by chunk_no put every first chunk on the
+      // same pair, which left storage-2 almost empty under a workload of single-chunk files.)
+      const target_nodes = Array.from({ length: factor }, (_, i) => up[(b.chunk_id + i) % up.length]!.id);
       return ok('replication', req.id, { chunk_id: b.chunk_id, target_nodes, replication_factor: factor });
     },
   );

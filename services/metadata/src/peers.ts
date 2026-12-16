@@ -69,12 +69,12 @@ export class Membership {
   }
 }
 
-export async function planChunk(peers: Peers, chunkId: number, size: number, chunkNo: number, requestId: string): Promise<string[]> {
+export async function planChunk(peers: Peers, chunkId: number, size: number, requestId: string): Promise<string[]> {
   const { data } = await callJson<{ target_nodes: string[] }>(`${peers.replicationUrl}/replication/plan`, {
     method: 'POST',
     caller: peers.self,
     requestId,
-    json: { chunk_id: chunkId, size, chunk_no: chunkNo },
+    json: { chunk_id: chunkId, size },
     timeoutMs: 3000,
   });
   return data.target_nodes;
