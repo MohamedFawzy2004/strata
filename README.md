@@ -59,7 +59,7 @@ covers ports, troubleshooting and resets.
 | `npm run lint` | 7 project rules, including service boundaries (imports, SQL, databases) and LF formatting | nothing |
 | `npm run ci:static` | workflow policy (34 checks), manifests and the static API drift check (27 checks) | nothing |
 | `npm run routes:check` | every OpenAPI document against the 40 frozen operations | nothing (`--live` uses the profile) |
-| `npm test` | unit tests of all five services (81), each against disposable databases | `dev:db:up` |
+| `npm test` | unit tests of the shared kit and all five services (89), each against disposable databases | `dev:db:up` |
 | `npm run test:integration` | tokens and refresh, node registration and epoch fencing, upload and byte-exact download, placement, ownership, chaos, controlled 503, integrity scan, delete and cleanup (14) | running profile |
 | `npm run test:contract` | all 40 operations on a success and a failure path, each response validated against the OpenAPI (16) | running profile |
 | `node --test --test-concurrency=1 "tests/recovery/**/*.test.ts"` | storage-2 loss: detection, repair, availability, cleanup (4) | running profile |
