@@ -96,6 +96,10 @@ export async function buildApp(cfg: RegistryConfig, pool: pg.Pool, state: PgStat
   const nodeUp = metrics.gauge('strata_node_up', '1 if the storage node is UP in the Registry.', ['node_id']);
   const usedBytes = metrics.gauge('strata_storage_used_bytes', 'Bytes stored per node, reported by heartbeat.', ['node_id']);
   const transitions = metrics.counter('strata_node_down_transitions_total', 'UP to DOWN transitions committed by this pod.', ['node_id']);
+  // Create each node's series at 0. A labelled counter otherwise appears only on its first inc(), and
+  // Prometheus increase()/rate() cannot see a series that starts at 1: the first DOWN after a pod start
+  // would be invisible to panels and alerts.
+  for (const node_id of cfg.nodeUrls.keys()) transitions.inc({ node_id }, 0);
   const outboxPending = metrics.gauge('strata_outbox_pending', 'Undelivered NodeDown events.');
   const deliveries = metrics.counter('strata_outbox_deliveries_total', 'NodeDown delivery attempts.', ['result']);
   const heartbeats = metrics.counter('strata_heartbeats_total', 'Heartbeats by outcome.', ['result']);

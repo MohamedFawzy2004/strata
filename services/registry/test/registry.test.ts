@@ -162,6 +162,15 @@ describe('heartbeat fencing', () => {
 });
 
 describe('failure detection and NodeDown delivery', () => {
+  // Found in demo rehearsal 2: a labelled counter only appears on its first inc(), so the first DOWN after a
+  // Registry pod starts showed up as a new series at 1 and Prometheus increase()/rate() saw no change.
+  test('every configured node exports its DOWN-transition counter at 0 before any transition', async () => {
+    const metrics = (await app.inject('/metrics')).body;
+    for (const node_id of cfg.nodeUrls.keys()) {
+      assert.equal(metricValue(metrics, 'strata_node_down_transitions_total', { node_id }), 0, node_id);
+    }
+  });
+
   test('threshold: 14.9 s stays UP, 15.1 s goes DOWN exactly once with one outbox event', async () => {
     const { bootId, epoch } = await register('storage-2');
     await ageNode('storage-2', 14.9);
@@ -172,6 +181,8 @@ describe('failure detection and NodeDown delivery', () => {
     assert.deepEqual(await reg.sweepOnce(), [], 'second sweep must not transition again');
     const events = await pool.query(`SELECT failure_epoch FROM node_events_outbox WHERE node_id = 'storage-2'`);
     assert.equal(events.rowCount, 1);
+    const m = (await app.inject('/metrics')).body;
+    assert.equal(metricValue(m, 'strata_node_down_transitions_total', { node_id: 'storage-2' }), 1, 'the series moves 0 -> 1');
     // status_changed_at and last_seen come from the same (database) clock, so the threshold is checkable
     // without trusting the observer's clock.
     const node = (await app.inject({ url: '/nodes?status=ALL', headers: asMeta })).json().data.nodes.find((n: { id: string }) => n.id === 'storage-2');
