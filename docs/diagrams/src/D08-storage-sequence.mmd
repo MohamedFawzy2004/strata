@@ -11,6 +11,7 @@ sequenceDiagram
   S->>V: delete tmp/*.part (interrupted writes)
   S->>V: drop catalog rows whose file is missing, adopt files without a row (sha256 recomputed)
   S->>G: POST /nodes/register {node_id, boot_id (new UUID), base_url}
+  Note over G: source address must match the node's own DNS name (shared token, per-pod identity)
   G-->>S: 200 {epoch, heartbeat_seconds 5, node_down_seconds 15}
   loop every 5 s
     S->>G: POST /nodes/{id}/heartbeat {epoch, seq+1, boot_id, used_bytes}

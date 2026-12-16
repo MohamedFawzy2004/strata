@@ -9,6 +9,7 @@ sequenceDiagram
   participant GDB as registry-db (private)
   participant R as Replication
   S->>G1: POST /nodes/storage-1/heartbeat {epoch, seq, boot_id}
+  G1->>G1: resolve storage-1.storage (its pod IP), require the request to come from it, else 403
   G1->>GDB: UPDATE nodes SET last_seen = now() WHERE epoch, boot_id match AND seq < new seq AND UP
   G1-->>S: 200
   Note over S: storage-1 stops (pod deleted, node lost)
