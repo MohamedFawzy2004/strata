@@ -131,7 +131,8 @@ function timeseries({ title, description, targets, unit = 'short', w = 12, h = 8
       overrides,
     },
     options: {
-      legend: { showLegend: true, displayMode: 'list', placement: 'bottom', calcs: [] },
+      // A table legend with the last and peak values lets a reader quote numbers from a screenshot.
+      legend: { showLegend: true, displayMode: 'table', placement: 'bottom', calcs: ['lastNotNull', 'max'] },
       tooltip: { mode: 'multi', sort: 'desc' },
     },
   });
@@ -249,7 +250,8 @@ stat({
   unit: 's',
   decimals: 3,
   sparkline: true,
-  fixed: C.cyan,
+  // Green under 0.5 s, amber to 2 s, red beyond: a 1 MiB chunk upload through three hops should stay well under 2 s.
+  steps: [[STATUS.good, null], [STATUS.warning, 0.5], [STATUS.critical, 2]],
 });
 endLine();
 
