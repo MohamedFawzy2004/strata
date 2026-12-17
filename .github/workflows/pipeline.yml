@@ -32,6 +32,12 @@ on:
 permissions:
   contents: read
 
+# Naming the shell makes GitHub run every step as `bash --noprofile --norc -eo pipefail {0}`. Without it a
+# step runs as `bash -e {0}`, and `staging.mjs ... | tee log` would pass with tee's status after a failure.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: pipeline-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

@@ -57,7 +57,7 @@ covers ports, troubleshooting and resets.
 | --- | --- | --- |
 | `npm run typecheck` | `tsc --noEmit` across all workspaces | nothing |
 | `npm run lint` | 7 project rules, including service boundaries (imports, SQL, databases) and LF formatting | nothing |
-| `npm run ci:static` | workflow policy (34 checks), manifests and the static API drift check (37 checks) | nothing |
+| `npm run ci:static` | workflow policy (35 checks), manifests and the static API drift check (37 checks) | nothing |
 | `npm run routes:check` | every OpenAPI document against the 40 frozen operations | nothing (`--live` uses the profile) |
 | `npm test` | unit tests of the shared kit and all five services (92), each against disposable databases | `dev:db:up` |
 | `npm run test:integration` | tokens and refresh, node registration and epoch fencing, upload and byte-exact download, placement, ownership, chaos, controlled 503, integrity scan, delete and cleanup (14) | running profile |

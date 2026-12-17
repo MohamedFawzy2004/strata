@@ -55,6 +55,11 @@ check(injected.length === 0, `no \${{ }} expressions inside run scripts${injecte
 const secretsIn = Object.entries(jobs).filter(([id, j]) => !['push', 'staging', 'tag'].includes(id) && /\$\{\{\s*secrets\./.test(JSON.stringify(j))).map(([id]) => id);
 check(secretsIn.length === 0, `stages 1-4 (pull requests) use no secrets${secretsIn.length ? ' -- ' + secretsIn.join(', ') : ''}`);
 check(jobs.staging?.concurrency?.group && jobs.staging.concurrency['cancel-in-progress'] === false, 'staging deployments are serialized and never cancelled mid-deploy');
+// GitHub runs a step without `shell:` as `bash -e {0}`, which has no pipefail: `staging.mjs ... | tee log`
+// then exits with tee's status and a failed staging turns the job green (seen in the first remote drill).
+// Naming the shell `bash` makes GitHub use `bash --noprofile --norc -eo pipefail {0}` for every step.
+const shells = steps.filter((s) => typeof s.run === 'string' && (s.shell ?? jobs[s.job]?.defaults?.run?.shell ?? wf.defaults?.run?.shell) !== 'bash').map((s) => `${s.job}: ${s.name ?? s.run.trim().split('\n')[0].slice(0, 40)}`);
+check(shells.length === 0, `every run step uses bash with pipefail, so a failing command in a pipe fails the step${shells.length ? ` -- ${shells.length} steps without it, e.g. ${shells.slice(0, 3).join('; ')}` : ''}`);
 
 const failed = results.filter((ok) => !ok).length;
 console.log(`\n# workflow policy: ${failed ? `FAIL (${failed})` : 'PASS'}  ${results.length} checks`);
