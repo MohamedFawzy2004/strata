@@ -61,7 +61,8 @@ node scripts/ci/staging.mjs --baseline .release/r/baseline --candidate .release/
 
 ## Remote runs
 
-The owner approved publishing on 17 Dec 2026. The steps below were followed; run links are in
+The owner approved publishing on 17 Dec 2026. The steps below were followed (no reviewers or branch
+protection: see step 2); run links are in
 [docs/evidence/README.md](evidence/README.md).
 
 1. Create a private repository, add it as `origin` and push `main`.
