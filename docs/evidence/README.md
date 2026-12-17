@@ -8,28 +8,34 @@ Status words: **verified** (run and passed at the named commit), **stale** (pass
 code has changed since, so it must be re-run), **blocked** (needs an action outside this machine), and
 **not run**.
 
-## Current (commit `1ee2d23`, 15 Dec 2026)
+## Current (code commit `cf5d765`, 17 Dec 2026)
+
+Every row below was run at `cf5d765` with a clean tree. Container images in the cluster carry the label
+`org.opencontainers.image.revision=cf5d765`. Commits after `cf5d765` change documentation only.
 
 | Check | Result | Status |
 | --- | --- | --- |
-| Clean clone (`git clone --no-local`, no `.env`, `npm ci`) | typecheck, lint 7/7, workflow policy 34 + manifests 27, routes-check 40 operations with 0 problems, no OpenAPI drift, unit 81/81, integration 14/14, contract 16/16 | verified |
-| Route contract | all 39 required route instances plus X01, each on a success and a failure path; every status documented and every JSON body valid against its OpenAPI document; request ID echoed | verified |
-| Security review | ownership, input bounds, credentials, redaction, races, resource limits. Three resource findings fixed with tests written first (`c79a7a9`, `a56f9a7`, `1ee2d23`). Four findings open (see `SECURITY.md`) | verified (review) |
-| Log redaction | none of the 11 secret values, no JWT, no bearer value and no test password in 23,430 log lines, which include the integration and contract runs at this commit | verified |
-| Public tree | 151 tracked files and 43 commits: no secrets, no `.env`, no data or sample uploads, no coursework documents; only placeholders in templates | verified |
+| Clean clone (`git clone --no-local`, no `.env`, `npm ci`) | 192 tracked files; typecheck, lint 7/7, workflow policy 34 + manifests 37, routes-check 40 operations with 0 problems, no OpenAPI drift, unit 92/92, integration 14/14, contract 16/16 | verified |
+| Local HA profile (9 processes) | routes-check `--live` 0 problems, integration 14/14, contract 16/16, schema check, readiness isolation with Replication's and Auth's database down | verified |
+| Local recovery drill | storage-2 loss: DOWN 15.96 s after the last heartbeat, 4 repairs, byte-exact downloads, stale-copy cleanup (4/4) | verified |
+| Kubernetes gate, clean state (`k8s-gate.mjs`) | 50/50: zero failed requests during pod deletions and scaling 2→4→2, restarts, PVC persistence, readiness exclusion; storage-pod loss with one DOWN transition across both Registry pods 15.05 s after the last heartbeat, 4 repairs, rejoin with a new epoch, stale copies cleaned | verified |
+| Kubernetes gate, backlog state | 50/50 twice: after a VM restart (200 open repair tasks left at the start; 3,321 right after the restart), then again with 12,956 queued NODE_DOWN tasks; DOWN 15.1-15.2 s after the last heartbeat and the test file's 4 repairs done in each run | verified |
+| Monitoring and chaos drill | 10/10: Prometheus scraped all 11 application pods; injected latency and errors, the node loss (one DOWN transition) and ~399 repairs were visible in the metrics; under-replicated chunks peaked at 390 and returned to 0; placement for files created in the drill 1067/1068/735 (storage-2 was down for part of it) | verified |
+| Staging rollback rehearsal (local Minikube) | a candidate whose Metadata never became Ready failed as designed; the baseline bundle was restored, digests verified, a seeded file read back byte-exact and the smoke checks passed (23/23) | verified locally; it does not replace a CI run |
+| Demonstration rehearsals (`docs/runbooks/demo.md`, commands as written) | two full rehearsals: every command exit 0, including the extended flow (restart, container exit, readiness, persistence); the lab, the state file and the repair queue were clean afterwards. The owner's own demonstration is still to come | verified (rehearsal) |
+| `actionlint` 1.7.7 on the workflow | 0 errors | verified |
+| Log redaction | none of 37 secret values (local and cluster), no JWT, no bearer value and no test password in 37,851 log lines from 25 sources, including every pod; HTTP metrics use 21 route templates, no IDs | verified |
+| Public tree | no secrets, no `.env`, no data or sample uploads, no coursework documents, no student details; `secret.yaml` files hold placeholders only | verified |
+| GitHub Actions pipeline | not run: no remote repository yet | blocked (owner action) |
 
-## Earlier results
+## Defects found by these runs (each fixed test-first; the failing runs are kept)
 
-| Check | Result | Commit | Status |
-| --- | --- | --- | --- |
-| Database schema (`npm run schema:check`) | required columns, keys, uniques, foreign keys and checks in 4 PostgreSQL databases and 3 Storage catalogs; a negative control fails as intended | `cedc90f` | verified (migrations unchanged since) |
-| Diagrams D01-D13 | 13 diagrams checked against the code; re-rendering reproduces the SVGs byte for byte | `e179320` | verified |
-| Kubernetes gate (`k8s-gate.mjs`) | 50/50: zero failed requests during pod deletions and scaling 2→4→2, restarts, PVC persistence, readiness exclusion; storage-pod loss with one DOWN transition across both Registry pods 15.6 s after the last heartbeat, 4 repairs, rejoin with a new epoch, stale copies cleaned | `5bbd0c8` | stale: M8 changed the services; images must be rebuilt and the gate re-run |
-| Local recovery drill | storage-2 loss: DOWN 15.15 s after the last heartbeat, repairs, byte-exact downloads, stale-copy cleanup | `5bbd0c8` | stale for the same reason |
-| Monitoring drill | 10/10 in Minikube: Prometheus scraped all 11 application pods; injected latency and errors, the node loss and 113 repairs were all visible in the metrics; under-replicated chunks returned to 0. Three earlier failed runs are kept, and their root cause was fixed | `36c9eee` | stale for the same reason |
-| Staging rollback rehearsal (local Minikube) | a candidate failed as designed; the baseline digests were restored and verified, the seeded file read back byte-exact, and the smoke checks passed (23/23) | `2971a9f` | verified locally; it does not replace a CI run |
-| GitHub Actions pipeline | not run: no remote repository yet | none | blocked (owner action) |
-| `actionlint` on the workflow | not run | none | blocked (needs approval for the corrected command) |
+| Found by | Defect | Fix |
+| --- | --- | --- |
+| Demo command `--steps storage-loss` on its own | the step crashed without the demo file and left Metadata at 3 replicas | `2618ed3`: the gate restores the lab after every run and refuses such a step with a clear message |
+| Grafana replica panel after the monitoring drill | placement rotated by chunk number, so single-chunk files never reached storage-2 (27 of ~2,930 replicas) | `3939df1`: rotate by chunk id (unit test 30/30/0 → 20/20/20; lab 382/382/382) |
+| Demo rehearsal monitoring check | the first DOWN after a Registry pod start was invisible to `increase()`: the labelled counter appeared at 1 | `cf5d765`: every node's series is created at 0 |
+| Security review | a Storage pod holding the shared token could register or heartbeat as another node | `f3f9d47`: source-address check (403 `IDENTITY_MISMATCH`) |
 
 ## What a single-node Minikube cannot prove
 
@@ -44,7 +50,7 @@ These guarantees are designed and tested at the process level, but this lab cann
   covered by unit and race tests, not by a partitioned network.
 - **Scheduling and anti-affinity.** With one node, the scheduler cannot spread replicas, so placement
   rules across nodes were not observed.
-- **Load and latency at scale.** The monitoring drill ran about 1,360 uploads and 2,730 downloads on a
+- **Load and latency at scale.** Each monitoring drill ran about 1,300 uploads and 2,700 downloads on a
   laptop with 2.6 GB for the cluster. No throughput, tail-latency or capacity claim is made.
 - **The real pipeline.** Stages 5-8 (push to GHCR, staging from registry digests, the release tag) need
   GitHub. The local rehearsal used the same scripts but not the hosted runners or the registry.
