@@ -58,6 +58,15 @@ for (const db of ['auth-db', 'metadata-db', 'registry-db', 'replication-db']) {
   const s = of('StatefulSet', db);
   check(s?.spec.replicas === 1 && s.spec.volumeClaimTemplates?.length === 1, `${db}: private database, 1 replica with its own volume claim`);
 }
+// On a fresh volume the postgres image first runs a temporary server on the Unix socket only, then restarts.
+// pg_isready without -h asks that socket, reports ready during init, and clients connecting over TCP are cut
+// off ("Connection terminated unexpectedly", seen in a CI unit job). Every readiness check must use TCP.
+const dbProbes = app.filter((o) => o.kind === 'StatefulSet' && o.metadata.name.endsWith('-db'))
+  .flatMap((s) => s.spec.template.spec.containers.flatMap((c) => ['readinessProbe', 'livenessProbe'].map((p) => [`${s.metadata.name} ${p}`, c[p]?.exec?.command ?? []])));
+const composeChecks = [...readFileSync(join(root, 'deploy/compose.yaml'), 'utf8').matchAll(/pg_isready[^"\]]*/g)].map((m) => ['compose healthcheck', m[0].split(/\s+/)]);
+const socketOnly = [...dbProbes, ...composeChecks].filter(([, cmd]) => cmd.includes('pg_isready') && !cmd.some((a, i) => (a === '-h' && cmd[i + 1] === '127.0.0.1') || a === '--host=127.0.0.1')).map(([w]) => w);
+check(dbProbes.length === 8 && composeChecks.length > 0 && socketOnly.length === 0,
+  `every pg_isready check uses TCP (-h 127.0.0.1), not the init-time socket${socketOnly.length ? ' -- socket only: ' + socketOnly.join('; ') : ` (${dbProbes.length} probes, ${composeChecks.length} compose check)`}`);
 const svc = app.filter((o) => o.kind === 'Service');
 for (const name of ['auth', 'metadata', 'registry', 'replication']) {
   const s = svc.find((x) => x.metadata.name === name);

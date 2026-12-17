@@ -5,7 +5,7 @@ the cluster stays up from deploy to rollback. See ADR 0012 for the design.
 
 | # | Job | Runs on | Gate |
 | --- | --- | --- | --- |
-| 1 | `lint` | every PR, push to main, dispatch | `npm ci`; the project lint (7 rules, including LF formatting); `tsc --noEmit`; the workflow policy (35 checks, including bash with `pipefail` for every step); manifests plus the static API drift check (37 checks); `npm audit` of runtime dependencies |
+| 1 | `lint` | every PR, push to main, dispatch | `npm ci`; the project lint (7 rules, including LF formatting); `tsc --noEmit`; the workflow policy (35 checks, including bash with `pipefail` for every step); manifests plus the static API drift check (38 checks); `npm audit` of runtime dependencies |
 | 2 | `unit` | same | one job per service, each with its own private database container; JUnit reports kept as artifacts; `fail-fast` blocks later stages |
 | 3 | `integration` | same | four Postgres containers and nine Node processes, including 3 Storage nodes. Checks the live OpenAPI against `contracts/` and `routes-check`, the upload/download flow with SHA-256 (14 tests), the route contract (every one of the 39 mandatory route instances plus X01 on a success and a failure path, each response checked against its service's OpenAPI document; 16 tests), storage-node loss and recovery (4 tests), and `gate-ops`. Every step has a timeout, and the job cleans up only its own processes and containers |
 | 4 | `build` | same | five images built from one SHA (`REVISION` label = commit), exported with `docker save` plus `sha256sum` |
