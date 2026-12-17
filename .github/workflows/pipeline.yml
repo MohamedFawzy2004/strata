@@ -8,7 +8,7 @@
 #   mode=release         deploy the candidate over the last released bundle; tag it only if smoke passes
 #   mode=rollback-drill  deploy a candidate whose metadata readiness never passes; the job must roll back,
 #                        verify the previous digests and the seeded file's bytes, and STAY FAILED (no tag)
-# The release tag job uses the protected environment "release" (required reviewer = the owner).
+# The release tag job uses the environment "release" (deployments from main only; see docs/ci.md for the reviewer gate).
 # Every third-party action is pinned to a full commit SHA. No job is triggered by tags or releases.
 name: pipeline
 

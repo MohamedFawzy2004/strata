@@ -59,16 +59,20 @@ node scripts/ci/release.mjs render --lock .release/r/cand.lock.json --out .relea
 node scripts/ci/staging.mjs --baseline .release/r/baseline --candidate .release/r/candidate --work .release/r/work
 ```
 
-## Remote runs (owner actions; none done yet)
+## Remote runs
 
-Nothing has been pushed. GitHub, GHCR and the release tag stay pending until the owner approves. To
-enable the remote runs:
+The owner approved publishing on 17 Dec 2026. The steps below were followed; run links are in
+[docs/evidence/README.md](evidence/README.md).
 
 1. Create a private repository, add it as `origin` and push `main`.
 2. Protect `main`. Create the environment `release` with the owner as a required reviewer.
+   On a private repository under GitHub Free, both are refused (HTTP 403 for branch protection and
+   rulesets, HTTP 422 for required reviewers). What remains: the repository is private with one
+   collaborator, stages 5-8 start only from a manual dispatch on `main`, and `release` accepts
+   deployments from `main` only. With GitHub Pro (or a public repository) add both protections.
 3. Run `pipeline` from the Actions tab with `mode=rollback-drill`. The expected result is a red run,
    with `staging-summary.json` showing `CANDIDATE_FAILED` and `rescued: true`, and no tag.
-4. Run `pipeline` with `mode=release` and `version=v1.0.0`, then approve the `release` environment. The
+4. Run `pipeline` with `mode=release` and `version=v1.0.0` (and approve the `release` environment where reviewers are available). The
    expected result is a green run, a `v1.0.0` release with the bundle, and five GHCR digests.
 5. Run `mode=rollback-drill` again. This time the baseline is the `v1.0.0` bundle downloaded from the
    release.
