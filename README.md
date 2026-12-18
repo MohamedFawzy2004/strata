@@ -1,96 +1,58 @@
-# Strata
+# Strata · Distributed file storage
 
-Strata is a distributed file store built as five REST services. Uploaded files are split into 1 MiB chunks,
-and each chunk is stored on two of three Storage nodes and verified by SHA-256. When a node stops sending
-heartbeats, the system notices within about 15 seconds and copies its chunks to the remaining nodes. A file
-can still be downloaded while one node is down.
+**CSE272 · Parallel & Distributed Systems**  
+**Mohamed Ahmed Fawzy Abdelsaid** · Student ID **22100881**  
+Individual project · 18 December 2026
 
-It is an individual course project for Parallel and Distributed Systems. It runs on one machine, either as
-local processes or in a single-node Minikube cluster.
+[Project report (PDF)](CSE272-Strata.pdf) · [Source and setup](strata/README.md) · [Live demonstration](DEMO.md) · [Release v1.0.0](https://github.com/MohamedFawzy2004/strata/releases/tag/v1.0.0)
 
-## Services
+Strata splits a file into chunks and writes each one to two of three storage nodes. In the Kubernetes recovery test at the release revision,
+the system repaired all four affected chunks after one node stopped. A download with the node still
+offline matched the original file's SHA-256 digest.
 
-| Service | Port | Owns | Role |
-| --- | --- | --- | --- |
-| Auth | 7101 | PostgreSQL `auth` | users, Argon2id passwords, JWT access tokens, rotating refresh tokens, login throttle |
-| Metadata | 7102 | PostgreSQL `metadata` | files, chunk catalog, replica locations; entry point for upload, download and delete |
-| Storage ×3 | 7103 (k8s), 7110–7112 (local) | SQLite catalog + data volume per node | stores and serves chunk bytes, verifies digests, registers and heartbeats |
-| Registry | 7104 | PostgreSQL `registry` | node membership, failure detection, NodeDown events through an outbox |
-| Replication | 7105 | PostgreSQL `replication` | placement, repair tasks with leases, integrity scans |
+## System design
 
-Kubernetes runs 2/2/3/2/2 application pods (Auth, Metadata, Storage, Registry, Replication) and one private
-database per PostgreSQL owner. Services communicate only over REST. The diagrams are in
-[docs/diagrams](docs/diagrams/README.md), and the design decisions in [docs/adr](docs/adr/README.md).
+| Diagram | What it shows |
+| --- | --- |
+| [D11 · Event-driven architecture](strata/docs/diagrams/png/D11-system-architecture.png) | REST boundaries, the asynchronous NodeDown notification, private databases and references to GFS and HDFS |
+| [D12 · Upload collaboration](strata/docs/diagrams/png/D12-upload-collaboration.png) | Authentication, placement, two storage confirmations and the final metadata commit |
+| [D13 · Kubernetes deployment](strata/docs/diagrams/png/D13-kubernetes-deployment.png) | Deployments, StatefulSets, volumes, service discovery and monitoring |
 
-The API has 24 business operations and 15 common operations (`/health`, `/ready` and `/metrics` on each of
-the five services), listed in [contracts/operations.json](contracts/operations.json). One extra internal
-route, **X01** (`GET /internal/chunks`, ADR 0003), is an extension and is always reported separately. Each
-service's OpenAPI 3.1 document is in [contracts/openapi](contracts/openapi). Captured request and response
-examples are in [docs/api/examples.md](docs/api/examples.md).
+## Five services and ten service diagrams
 
-## Requirements
+| Service | Data ownership | ERD | Sequence | Schema | OpenAPI | Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Auth](strata/services/auth/) | User accounts, login attempts and refresh token families | [D01](strata/docs/diagrams/png/D01-auth-erd.png) | [D06](strata/docs/diagrams/png/D06-auth-sequence.png) | [SQL](strata/services/auth/migrations/) | [API](strata/contracts/openapi/auth.json) | [Tests](strata/services/auth/test/) |
+| [Metadata](strata/services/metadata/) | File state, ordered chunks, replica locations and deletion | [D02](strata/docs/diagrams/png/D02-metadata-erd.png) | [D07](strata/docs/diagrams/png/D07-metadata-sequence.png) | [SQL](strata/services/metadata/migrations/) | [API](strata/contracts/openapi/metadata.json) | [Tests](strata/services/metadata/test/) |
+| [Storage](strata/services/storage/) | A separate SQLite catalog, volume and fault rules on each node | [D03](strata/docs/diagrams/png/D03-storage-erd.png) | [D08](strata/docs/diagrams/png/D08-storage-sequence.png) | [SQL](strata/services/storage/migrations/) | [API](strata/contracts/openapi/storage.json) | [Tests](strata/services/storage/test/) |
+| [Node Registry](strata/services/registry/) | Membership, heartbeats and the failure event outbox | [D04](strata/docs/diagrams/png/D04-registry-erd.png) | [D09](strata/docs/diagrams/png/D09-registry-sequence.png) | [SQL](strata/services/registry/migrations/) | [API](strata/contracts/openapi/registry.json) | [Tests](strata/services/registry/test/) |
+| [Replication](strata/services/replication/) | Placement policy, repair leases, retries and integrity scans | [D05](strata/docs/diagrams/png/D05-replication-erd.png) | [D10](strata/docs/diagrams/png/D10-replication-sequence.png) | [SQL](strata/services/replication/migrations/) | [API](strata/contracts/openapi/replication.json) | [Tests](strata/services/replication/test/) |
 
-- Node.js 24.19 (TypeScript runs directly with type stripping; there is no build step)
-- Docker (for the four local PostgreSQL containers)
-- For the cluster: Minikube and kubectl ([deploy/k8s/README.md](deploy/k8s/README.md))
+[All 13 diagrams with Mermaid sources, SVG and PNG exports](strata/docs/diagrams/README.md) · [API examples](strata/docs/api/examples.md) · [Design decisions](strata/docs/adr/README.md)
 
-On Windows, if the project path contains `&`, the npm `.cmd` shims fail. The scripts call
-`node node_modules/...` directly, so use `node scripts/<name>.mjs` or `npm run` as shown below.
+## Implementation and verification
 
-## Run locally
+| Requirement | Source and evidence |
+| --- | --- |
+| Independent services over REST | [40 operations](strata/contracts/operations.json) including 39 required operations and one internal reverse lookup. [Contract tests](strata/tests/contract/) check success and failure paths. |
+| Containers and configuration | [Dockerfile](strata/deploy/docker/Dockerfile) builds five service images. [Kubernetes](strata/deploy/k8s/) contains a deployment, service, ConfigMap and safe Secret template for each service. |
+| Automatic restart, readiness and scaling | [Cluster checks](strata/scripts/k8s-gate.mjs) and [demonstration commands](DEMO.md). During scaling from 2 to 4 to 2 Metadata pods, all 431 authenticated reads succeeded. |
+| Replication and recovery | [Upload and download tests](strata/tests/integration/) · [Node loss tests](strata/tests/recovery/) · [Measured results](CSE272-Strata.pdf) |
+| Observability and fault injection | [Prometheus and Grafana](strata/deploy/monitoring/) · [Recorded dashboard during the drill](Grafana.jpg) |
+| Delivery and rollback | [Workflow](strata/.github/workflows/pipeline.yml) · [Successful release](https://github.com/MohamedFawzy2004/strata/actions/runs/50010978075) · [Deliberately failed candidate and verified rollback](https://github.com/MohamedFawzy2004/strata/actions/runs/50012680190) · [Digests and test history](strata/docs/evidence/README.md) |
+
+## Reproduce the submission
+
+Clone this branch for Git-based checks, then follow [DEMO.md](DEMO.md). All application commands run inside `strata/`.
 
 ```sh
-npm ci
-node scripts/dev-secrets.mjs      # writes strata/.env (git-ignored); never prints values
-npm run dev:db:up                 # four private PostgreSQL containers
-node scripts/doctor.mjs           # read-only check of the prerequisites
-node scripts/dev-up.mjs           # 7 processes; --ha adds a second Registry and Replication (9)
+git clone --single-branch --branch cse272-submission https://github.com/MohamedFawzy2004/strata.git CSE272
+cd CSE272/strata
 ```
 
-Logs are written to `logs/<name>.log`. `node scripts/dev-down.mjs` stops exactly the processes it started,
-and `npm run dev:db:down` stops the databases. [docs/runbooks/local-profile.md](docs/runbooks/local-profile.md)
-covers ports, troubleshooting and resets.
-
-## Test
-
-| Command | What it checks | Needs |
-| --- | --- | --- |
-| `npm run typecheck` | `tsc --noEmit` across all workspaces | nothing |
-| `npm run lint` | 7 project rules, including service boundaries (imports, SQL, databases) and LF formatting | nothing |
-| `npm run ci:static` | workflow policy (35 checks), manifests and the static API drift check (38 checks) | nothing |
-| `npm run routes:check` | every OpenAPI document against the 40 frozen operations | nothing (`--live` uses the profile) |
-| `npm test` | unit tests of the shared kit and all five services (92), each against disposable databases | `dev:db:up` |
-| `npm run test:integration` | tokens and refresh, node registration and epoch fencing, upload and byte-exact download, placement, ownership, chaos, controlled 503, integrity scan, delete and cleanup (14) | running profile |
-| `npm run test:contract` | all 40 operations on a success and a failure path, each response validated against the OpenAPI (16) | running profile |
-| `node --test --test-concurrency=1 "tests/recovery/**/*.test.ts"` | storage-2 loss: detection, repair, availability, cleanup (4) | running profile |
-| `npm run schema:check` | live tables and constraints of the four PostgreSQL databases and the three Storage catalogs | running profile |
-| `node scripts/gate-ops.mjs --break replication` | one database down makes only its service unready, then it recovers | running profile |
-
-In Kubernetes, `node scripts/k8s-gate.mjs` runs the cluster checks from a probe pod inside the cluster
-(workloads, data path, restarts, scaling, storage loss).
-
-## Deploy and operate
-
-- Kubernetes (Minikube lab): [deploy/k8s/README.md](deploy/k8s/README.md)
-- Monitoring (Prometheus and Grafana, 23 panels, alerts): [deploy/monitoring/README.md](deploy/monitoring/README.md)
-- CI/CD (eight stages, release bundles by digest, staging rollback): [docs/ci.md](docs/ci.md)
-- Failure drills: [docs/runbooks/failure-drills.md](docs/runbooks/failure-drills.md)
-- Security controls and open findings: [SECURITY.md](SECURITY.md)
-
-## Status and evidence
-
-[docs/evidence/README.md](docs/evidence/README.md) lists what has been verified, at which commit, and what a
-single-node cluster cannot prove. The pipeline in `.github/workflows/pipeline.yml` has not run on GitHub
-yet: the repository is local only.
-
-## Layout
-
-```text
-services/<name>/   src, migrations, test (one directory per service)
-packages/kit/      shared HTTP envelope, guards, metrics, config (no domain logic)
-contracts/         operations.json and the OpenAPI documents
-deploy/            compose (local DBs), docker (one Dockerfile), k8s, monitoring
-scripts/           local profile, gates, checks, CI helpers
-tests/             integration, contract, recovery (live profile)
-docs/              adr, api, diagrams, runbooks, evidence, ci.md
-```
+The release ran on [`122617d`](https://github.com/MohamedFawzy2004/strata/commit/122617d). The code in this hand-in matches
+[`f440bb4`](https://github.com/MohamedFawzy2004/strata/commit/f440bb4), which added documentation after the release.
+The application README in this copy points to the completed runs. GitHub Actions runs from the
+[original workflow on main](https://github.com/MohamedFawzy2004/strata/blob/f440bb4/.github/workflows/pipeline.yml).
+The repository and run pages require GitHub access. The source, diagrams, report and demonstration
+instructions are also available in the [branch ZIP](https://github.com/MohamedFawzy2004/strata/archive/refs/heads/cse272-submission.zip).
