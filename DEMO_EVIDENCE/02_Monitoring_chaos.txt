@@ -1,0 +1,27 @@
+Monitoring and chaos injection gate
+Source: k8s-monitoring-cf5d765.txt
+Selected lines from the recorded run; this is not a new execution.
+
+# k8s monitoring + chaos drill  commit=cf5d765b6438569e09db980b33506adf5cbb03ab clean=yes images=cf5d765
+# k8s gate 2026-12-16T23:46:54.450Z (+0.0 s) steps=monitoring
+# context=strata server=v1.37.0
+## monitoring  2026-12-16T23:47:14.158Z (+19.7 s)
+PASS  Prometheus scrapes all 11 application pods (up == 1: 11)
+  traffic started (2 workers, uploads 0.2-1.1 MB + downloads)  2026-12-16T23:47:14.484Z (+20.0 s)
+  chaos: storage-1 latency 400 ms, storage-0 error-rate 0.3, both ttl 45 s  2026-12-16T23:48:14.488Z (+80.0 s)
+PASS  chaos rules accepted with the operator token (200/200)
+PASS  Prometheus sees the active rules: storage-0:error_rate, storage-1:latency
+  chaos reset on all nodes (200/200/200)  2026-12-16T23:49:10.866Z (+136.4 s)
+  node loss: storage scaled 3 -> 2 (storage-2 absent)  2026-12-16T23:49:10.866Z (+136.4 s)
+PASS  Prometheus shows storage-2 DOWN 136 s into the drill
+PASS  traffic finished: 1325 uploads, 2729 downloads, 806 intentional bad requests; 40 upload and 0 download failures
+PASS  under-replicated chunks back to 0 after the node returned
+PASS  Prometheus counted the traffic: ~1330.1 uploads available, ~2758.9 downloads ok, ~803.8 4xx responses
+PASS  chaos injections recorded: ~156.2 latency, ~54.2 error-rate faults; ~26.7 reads used another replica
+PASS  node loss recorded: storage-2 strata_node_up reached 0; ~1 DOWN transition(s)
+PASS  repairs recorded: ~398.9 successful repairs; under-replicated peaked at 390 and returned to 0
+  peak p95 business latency in the window: 413.5 ms (increase() values are extrapolated by Prometheus)
+  drill window 2026-12-16T23:47:14.476Z .. 2026-12-16T23:51:38.602Z
+  lab in its normal shape: normal replica counts, no chaos rules
+# result PASS  10 checks  2026-12-16T23:51:39.581Z (+285.1 s)
+exit=0

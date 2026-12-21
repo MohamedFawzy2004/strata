@@ -1,0 +1,46 @@
+GitHub Actions release pipeline
+Source: ci-release-v1.0.0.txt
+Selected lines from the recorded run; this is not a new execution.
+
+# release run  https://github.com/MohamedFawzy2004/strata/actions/runs/50010978075  commit=122617d
+conclusion=success 2026-12-17T08:31:51Z..2026-12-17T08:40:27Z
+  1 lint: success
+  3 integration: success
+  2 unit (replication): success
+  2 unit (auth): success
+  2 unit (registry): success
+  2 unit (storage): success
+  2 unit (metadata): success
+  4 build (replication): success
+  4 build (auth): success
+  4 build (metadata): success
+  4 build (storage): success
+  4 build (registry): success
+  5 push to GHCR: success
+  6+7 deploy and smoke on Minikube (rollback on failure): success
+  8 tag release: success
+v1.0.0 Strata v1.0.0 draft=false pre=false target=122617d4561a7f65550aed0c967716d56ee718ce
+https://github.com/MohamedFawzy2004/strata/releases/tag/v1.0.0
+# tag points at: 122617d4561a7f65550aed0c967716d56ee718ce
+# SHA256SUMS verified locally:
+strata-bundle.tar.gz: OK
+images.lock.json: OK
+test-summary.md: OK
+# result PASS  2026-12-17T08:33:24.391Z
+===== baseline: deploy  (+0 s)
+===== baseline: deploy: OK
+===== baseline: smoke  (+56 s)
+# result PASS  23 checks  2026-12-17T08:37:52.207Z (+14.5 s)
+===== baseline: smoke: OK
+===== baseline: seed a file  (+71 s)
+# result PASS  3 checks  2026-12-17T08:38:27.917Z (+35.7 s)
+===== baseline: seed a file: OK
+===== candidate: deploy (stage 6)  (+106 s)
+===== candidate: deploy (stage 6): OK
+===== candidate: smoke (stage 7)  (+109 s)
+# result PASS  23 checks  2026-12-17T08:39:11.854Z (+40.8 s)
+===== candidate: smoke (stage 7): OK
+===== candidate: seeded file intact  (+150 s)
+# result PASS  1 checks  2026-12-17T08:39:45.674Z (+33.7 s)
+===== candidate: seeded file intact: OK
+# staging result: CANDIDATE_PASSED

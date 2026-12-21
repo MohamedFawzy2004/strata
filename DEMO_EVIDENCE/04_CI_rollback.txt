@@ -1,0 +1,28 @@
+Intentional GitHub Actions rollback drill
+Source: ci-drill3-50012680190.txt
+Selected lines from the recorded run; this is not a new execution.
+
+# remote rollback drill #3 (baseline = v1.0.0)  run=https://github.com/MohamedFawzy2004/strata/actions/runs/50012680190  commit=122617d
+conclusion=failure 2026-12-17T08:41:57Z..2026-12-17T08:53:24Z
+baseline: last release v1.0.0
+===== baseline: deploy  (+0 s)
+===== baseline: deploy: OK
+===== baseline: smoke  (+54 s)
+===== baseline: smoke: OK
+===== baseline: seed a file  (+67 s)
+===== baseline: seed a file: OK
+===== candidate: deploy (stage 6)  (+102 s)
+===== candidate: deploy (stage 6): FAILED (exit 1)
+===== rollback: restore baseline bundle  (+284 s)
+===== rollback: restore baseline bundle: OK
+===== rollback: digests match baseline  (+310 s)
+===== rollback: digests match baseline: OK
+===== rollback: seeded file byte-exact  (+311 s)
+PASS  seeded file #2 still byte-exact (sha256 a0fc293c62940505..., 6 chunks x 2 replicas)
+===== rollback: seeded file byte-exact: OK
+===== rollback: smoke  (+317 s)
+===== rollback: smoke: OK
+# staging result: CANDIDATE_FAILED (baseline restored and verified)
+# staging-summary.json: result=CANDIDATE_FAILED rescued=true
+# baseline lock in artifact equals v1.0.0 lock: yes
+# tags: v1.0.0
