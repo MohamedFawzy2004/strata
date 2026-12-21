@@ -1,0 +1,32 @@
+STRATA / CSE272 - FINAL VERIFICATION, 21 DECEMBER 2026
+Mohamed Ahmed Fawzy Abdelsaid | 22100881
+Source revision: f440bb45309aaba2407d10c6642052cf30177a74
+
+NEW CHECKS (21 December, Cairo time)
+- TypeScript typecheck: exit 0.
+- Project lint: 7/7 passed.
+- GitHub workflow policy: 35/35 passed.
+- Kubernetes manifests and contracts: 38/38 passed.
+- Static API inventory: 40 operations, zero problems.
+- Storage and shared kit unit tests: 12 passed, 0 failed, 0 skipped.
+- Readable final report: 4 A4 pages; presentation: 11 slides with 11 speaker notes.
+- Minikube strata: four 2/2 deployments, Storage 3/3, four private databases 1/1; seven PVCs Bound.
+- Prometheus: 11/11 application targets up (count(up{job="strata"} == 1) = 11); maximum under-replicated chunks = 0.
+- Grafana health: database OK, version 12.1.0.
+- Live Kubernetes run executed inventory and upload flow from extracted submission:
+  PASS register 201 and upload 201 through the Services (got 201/201)
+  PASS 6 chunks, 2 replicas each: 12 02 01 12 02 01
+  PASS download byte-exact: 5242897 bytes, sha256 a0fc293c62940505...
+  PASS auth: deleted auth pod; replacement Ready in 3.6 s; 243 requests via the Service during it, 0 failed
+- GitHub release run 50010978075: all 15 jobs successful (eight pipeline stages).
+- GitHub latest push run 50014815633: lint, five unit jobs, integration and five builds successful; publication and deployment correctly skipped.
+- GitHub intentional rollback run 50012680190: staging job failed as designed, release tag skipped; see 04_CI_rollback.txt for restoration evidence.
+
+VERIFICATION BOUNDARIES
+- The final live gate was interrupted by the execution environment's outbound-telemetry safeguard. No failure was observed in the completed gate checks. Remaining live failure/re-replication, scaling and metrics-spike checks were not rerun in full on December 21. The actual completed runs from December 17 remain in 01_Kubernetes_gate.txt (50/50), 02_Monitoring_chaos.txt (10/10), and the Grafana screenshot.
+- The local PostgreSQL suite could not be rerun through the restricted Docker named pipe. The earlier 92/92 local units, 91/91 hosted service units, 14 integration, 16 contract and 4 recovery passes remain documented in RESULTS.md. A fresh archive dependency install hit a Windows sandbox restriction on workspace symlinks; the original installed working tree and GitHub CI were checked.
+- The existing Kubernetes workloads were verified Ready after the interrupted run. A disposable test file/account may remain in the dedicated lab; no generated secrets or test state are included here.
+- One physical Minikube host; no independent host or zone failure claim.
+- The student's own live demonstration and instructor access to the private repository remain required.
+
+No application source, report, or presentation was changed during this final review.
