@@ -1,4 +1,8 @@
-# Strata
+# STRATA | Distributed file storage
+
+**TypeScript · Kubernetes · PostgreSQL · Prometheus · Grafana**
+
+[Architecture](docs/diagrams/README.md) · [Run locally](#run-locally) · [Failure drills](docs/runbooks/failure-drills.md) · [Verification evidence](docs/evidence/README.md)
 
 Strata is a distributed file store built as five REST services. Uploaded files are split into 1 MiB chunks,
 and each chunk is stored on two of three Storage nodes and verified by SHA-256. When a node stops sending
@@ -80,8 +84,7 @@ In Kubernetes, `node scripts/k8s-gate.mjs` runs the cluster checks from a probe 
 ## Status and evidence
 
 [docs/evidence/README.md](docs/evidence/README.md) lists what has been verified, at which commit, and what a
-single-node cluster cannot prove. The pipeline in `.github/workflows/pipeline.yml` has not run on GitHub
-yet: the repository is local only.
+single-node cluster cannot prove. The documented v1.0.0 release pipeline ran on GitHub Actions; see the evidence above for the recorded run, rollback rehearsal and commit-specific lab results. This is a single-machine educational deployment, not a production availability claim.
 
 ## Layout
 
